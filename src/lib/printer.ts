@@ -60,7 +60,7 @@ export async function disconnectPrinter(): Promise<void> {
 async function sendRaw(data: Uint8Array): Promise<void> {
   if (!_device || !_device.opened) throw new Error("Printer not connected. Click 'Connect Printer' first.");
   // Send as single transfer — let the USB stack handle packetization
-  await _device.transferOut(_endpointOut, data);
+  await _device.transferOut(_endpointOut, new Uint8Array(data).buffer as ArrayBuffer);
 }
 
 // ─── Shared helpers ───────────────────────────────────────────────────────────
@@ -381,7 +381,7 @@ export async function testPrint(width_mm = 76, height_mm = 180): Promise<void> {
     "PRINT 1, 1",
   ].join("\r\n") + "\r\n";
   console.log("[TSPL] Sending:\n", cmd);
-  const result = await _device!.transferOut(_endpointOut, enc(cmd));
+  const result = await _device!.transferOut(_endpointOut, new Uint8Array(enc(cmd)).buffer as ArrayBuffer);
   console.log("[TSPL] transferOut result:", result.status, "bytes:", result.bytesWritten);
 }
 
@@ -401,7 +401,7 @@ export async function testPrintEscPos(): Promise<void> {
     GS, 0x56, 0x42, 0x00, // partial cut
   ]);
   console.log("[ESC/POS] Sending test, bytes:", buf.length);
-  const result = await _device!.transferOut(_endpointOut, buf);
+  const result = await _device!.transferOut(_endpointOut, new Uint8Array(buf).buffer as ArrayBuffer);
   console.log("[ESC/POS] transferOut result:", result.status, "bytes:", result.bytesWritten);
 }
 
