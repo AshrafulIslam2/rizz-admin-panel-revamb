@@ -14,7 +14,7 @@ type Product = {
   status?: string
   is_published?: boolean
   category?: { name?: string; slug?: string } | null
-  media?: { media_url: string; is_primary: boolean }[]
+  media?: { media_url: string; is_primary: boolean; media_type?: string; alt_text?: string | null }[]
   variants?: { price: number; sale_price?: number | null; stock_qty?: number; reserved_qty?: number }[]
 }
 
@@ -161,6 +161,12 @@ export default async function ProductsPage({
   const start = (page - 1) * perPage
   const pageItems = filtered.slice(start, start + perPage)
 
+  /** Product photos with no alt text, across the whole catalogue. */
+  const missingAlt = products.reduce(
+    (n, p) => n + (p.media ?? []).filter((m) => (m.media_type ?? 'IMAGE') !== 'VIDEO' && !(m.alt_text ?? '').trim()).length,
+    0,
+  )
+
   /** Paging links must carry the filters, or page 2 would drop them. */
   const hrefFor = (pageNo: number, size = perPage) => {
     const qs = new URLSearchParams()
@@ -183,6 +189,10 @@ export default async function ProductsPage({
             <p className="text-sm text-slate-600 mt-1">Manage your catalog, pricing, and product details in one place.</p>
           </div>
           <div className="flex items-center gap-3">
+            <Link href="/products/alt-text" className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50">
+              Image alt text
+              {missingAlt > 0 && <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700">{missingAlt} missing</span>}
+            </Link>
             <Link href="/admin/products/new" className="inline-flex items-center gap-2 bg-slate-900 text-white px-5 py-2.5 rounded-full shadow hover:bg-slate-800">
               <span className="text-lg leading-none">+</span>
               Create Product

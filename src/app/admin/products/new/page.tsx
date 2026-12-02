@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { CLIENT_API_BASE } from "@/lib/api-base";
+import { slugify, slugifyWhileTyping } from "@/lib/slug";
 
 const API = CLIENT_API_BASE;
 
@@ -25,21 +26,31 @@ export default function NewProductPage() {
     status: "DRAFT",
   });
 
+  /**
+   * True once the admin types in the slug box. Until then the slug follows the
+   * name on every keystroke. (It used to be generated only while the slug was
+   * empty — so it froze at the first letter typed, giving URLs like /r.)
+   */
+  const [slugEdited, setSlugEdited] = useState(false);
+
   function set(key: keyof typeof form, val: string) {
-    setForm((f) => ({ ...f, [key]: val }));
-    if (key === "name" && !form.slug) {
-      const slug = val.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
-      setForm((f) => ({ ...f, name: val, slug }));
-    }
+    setForm((f) => {
+      if (key === "name" && !slugEdited) return { ...f, name: val, slug: slugify(val) };
+      if (key === "slug") return { ...f, slug: slugifyWhileTyping(val) };
+      return { ...f, [key]: val };
+    });
   }
 
   async function handleCreate() {
     if (!form.name.trim()) { setError("Product name is required."); return; }
+    const finalSlug = slugify(form.slug) || slugify(form.name);
+    if (finalSlug.length < 3) { setError("The URL slug is too short — use at least a few words from the name."); return; }
     setSaving(true);
     setError(null);
     try {
       const payload = {
         ...form,
+        slug: finalSlug,
         category_id: form.category_id || undefined,
         sku: form.sku || undefined,
         short_description: form.short_description || undefined,
@@ -105,10 +116,18 @@ export default function NewProductPage() {
               <p className={lbl}>Slug (URL)</p>
               <input
                 value={form.slug}
-                onChange={(e) => set("slug", e.target.value)}
+                onChange={(e) => { setSlugEdited(true); set("slug", e.target.value); }}
+                onBlur={() => setForm((f) => ({ ...f, slug: slugify(f.slug) }))}
                 placeholder="mens-classic-tan-loafer"
                 className={field}
               />
+              <p className="mt-1 truncate text-[11px] text-slate-400">
+                rizzleather.com/brand/catalog/<span className="text-slate-600">{form.slug || "…"}</span>
+                {slugEdited && (
+                  <button type="button" onClick={() => { setSlugEdited(false); setForm((f) => ({ ...f, slug: slugify(f.name) })); }}
+                    className="ml-2 font-semibold text-teal-700 hover:underline">Reset from name</button>
+                )}
+              </p>
             </div>
           </div>
 
