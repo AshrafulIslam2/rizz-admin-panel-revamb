@@ -9,6 +9,7 @@ import {
   type LabelData,
 } from "@/lib/printer";
 import { CLIENT_API_BASE } from "@/lib/api-base";
+import { slugify, slugifyWhileTyping } from "@/lib/slug";
 
 const API = CLIENT_API_BASE;
 
@@ -367,7 +368,7 @@ function BasicTab({
     setForm((f) => ({
       ...f,
       name: aiData.en?.name ?? f.name,
-      slug: aiData.en?.slug ?? f.slug,
+      slug: aiData.en?.slug ? slugify(aiData.en.slug) : f.slug,
       short_description: aiData.en?.short_description ?? f.short_description,
       description: aiData.en?.description ?? f.description,
     }));
@@ -405,8 +406,16 @@ function BasicTab({
           <input value={form.sku} onChange={(e) => set("sku", e.target.value)} className={field} />
         </div>
         <div>
-          <p className={lbl}>Slug</p>
-          <input value={form.slug} onChange={(e) => set("slug", e.target.value)} className={field} />
+          <p className={lbl}>Slug (URL)</p>
+          <input value={form.slug}
+            onChange={(e) => set("slug", slugifyWhileTyping(e.target.value))}
+            onBlur={() => set("slug", slugify(form.slug) || slugify(form.name))}
+            className={field} />
+          {form.slug !== ((initial.slug as string) ?? "") && (initial.slug as string) && (
+            <p className="mt-1 text-[11px] text-amber-700">
+              Page moves to /brand/catalog/{slugify(form.slug) || "…"} — the old URL /{initial.slug as string} will redirect (301) automatically.
+            </p>
+          )}
         </div>
       </div>
       <div>
@@ -1061,6 +1070,15 @@ function ImagesTab({ productId }: { productId: string }) {
   const [uploading, setUploading] = useState(false);
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
 
+  // ── Alt text editing ──
+  /** What the product is, for the AI. */
+  const [productInfo, setProductInfo] = useState<{ name: string; category: string; material: string }>({ name: "", category: "", material: "" });
+  /** Unsaved alt text per image id. */
+  const [altDrafts, setAltDrafts] = useState<Record<string, string>>({});
+  const [savingAlt, setSavingAlt] = useState<string | null>(null);
+  const [generating, setGenerating] = useState<Record<string, boolean>>({});
+  const [bulk, setBulk] = useState<{ done: number; total: number } | null>(null);
+
   useEffect(() => {
     fetch(`${API}/products/${productId}/media`, { cache: "no-store" })
       .then((r) => r.ok ? r.json() : [])
@@ -1074,6 +1092,7 @@ function ImagesTab({ productId }: { productId: string }) {
     fetch(`${API}/products/${productId}`, { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((p) => {
+        setProductInfo({ name: p?.name ?? "", category: p?.category?.name ?? "", material: p?.material ?? "" });
         const list: string[] = Array.from(new Set(
           (p?.variants ?? [])
             .map((v: any) => String(v.attributes?.color ?? v.color ?? "").trim())
@@ -1131,6 +1150,72 @@ function ImagesTab({ productId }: { productId: string }) {
     } finally { setUploading(false); }
   }
 
+  /** Ask the AI to look at one photo and write its alt text. */
+  async function generateAlt(img: { id: string; url: string; color?: string | null }): Promise<string> {
+    setGenerating((g) => ({ ...g, [img.id]: true }));
+    try {
+      const r = await fetch("/api/generate-alt-text", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image_url: img.url, product: productInfo, color: img.color ?? "" }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d?.alt_text) throw new Error(d?.error || "AI could not write alt text.");
+      return d.alt_text as string;
+    } finally {
+      setGenerating((g) => ({ ...g, [img.id]: false }));
+    }
+  }
+
+  async function generateAltInto(img: { id: string; url: string; color?: string | null }) {
+    setMsg(null);
+    try {
+      const alt = await generateAlt(img);
+      setAltDrafts((d) => ({ ...d, [img.id]: alt }));
+      setMsg({ text: "Alt text written — check it, then Save.", ok: true });
+    } catch (e: any) {
+      setMsg({ text: e?.message || "AI could not write alt text.", ok: false });
+    }
+  }
+
+  async function saveAlt(id: string, value?: string) {
+    const alt = (value ?? altDrafts[id] ?? "").trim();
+    setSavingAlt(id);
+    try {
+      await api(`/products/${productId}/media/${id}`, "PATCH", { alt_text: alt });
+      setImages((imgs) => imgs.map((i) => (i.id === id ? { ...i, alt } : i)));
+      setAltDrafts((d) => { const n = { ...d }; delete n[id]; return n; });
+      if (value === undefined) setMsg({ text: "Alt text saved.", ok: true });
+    } catch {
+      setMsg({ text: "Could not save alt text.", ok: false });
+      throw new Error("save failed");
+    } finally {
+      setSavingAlt(null);
+    }
+  }
+
+  /** Write and save alt text for every photo that has none, one at a time. */
+  async function fillMissingAlts() {
+    const missing = images.filter((i) => !(i.alt ?? "").trim());
+    if (missing.length === 0) return;
+    setMsg(null);
+    setBulk({ done: 0, total: missing.length });
+    let ok = 0;
+    for (const img of missing) {
+      try {
+        const alt = await generateAlt(img);
+        await saveAlt(img.id, alt);
+        ok++;
+      } catch { /* keep going; reported below */ }
+      setBulk((b) => (b ? { ...b, done: b.done + 1 } : b));
+    }
+    setBulk(null);
+    setMsg({
+      text: ok === missing.length ? `Alt text written for ${ok} photo${ok === 1 ? "" : "s"}.` : `${ok} of ${missing.length} done — try the rest again.`,
+      ok: ok === missing.length,
+    });
+  }
+
   async function setPrimary(id: string) {
     try {
       await api(`/products/${productId}/media/${id}`, "PATCH", { is_primary: true });
@@ -1149,6 +1234,25 @@ function ImagesTab({ productId }: { productId: string }) {
   return (
     <div className="space-y-5">
       {msg && <Msg text={msg.text} ok={msg.ok} />}
+      {images.length > 0 && (() => {
+        const missingCount = images.filter((i) => !(i.alt ?? "").trim()).length;
+        return (
+          <div className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${missingCount ? "border-amber-200 bg-amber-50 text-amber-800" : "border-emerald-200 bg-emerald-50 text-emerald-800"}`}>
+            <span>
+              {missingCount
+                ? `${missingCount} of ${images.length} photo${images.length === 1 ? "" : "s"} have no alt text.`
+                : `All ${images.length} photos have alt text.`}
+              {bulk && ` Writing… ${bulk.done}/${bulk.total}`}
+            </span>
+            {missingCount > 0 && (
+              <button onClick={fillMissingAlts} disabled={!!bulk || !productInfo.name}
+                className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50">
+                {bulk ? "Writing…" : "✨ Write missing alt text with AI"}
+              </button>
+            )}
+          </div>
+        );
+      })()}
       {images.length > 0 && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
           {images.map((img) => (
@@ -1161,6 +1265,40 @@ function ImagesTab({ productId }: { productId: string }) {
                 <div className="absolute top-2 right-2 rounded-full bg-slate-900/85 px-2 py-0.5 text-[10px] font-bold text-white">{img.color}</div>
               )}
               <div className="bg-white border-t border-slate-200 p-1.5 space-y-1.5">
+                {/* Alt text — editable any time, not just at upload. */}
+                {(() => {
+                  const value = altDrafts[img.id] ?? img.alt ?? "";
+                  const dirty = altDrafts[img.id] !== undefined && altDrafts[img.id] !== (img.alt ?? "");
+                  const empty = !value.trim();
+                  return (
+                    <div>
+                      <div className="mb-0.5 flex items-center justify-between">
+                        <span className={`text-[10px] font-semibold uppercase tracking-wide ${empty ? "text-rose-600" : "text-slate-400"}`}>
+                          {empty ? "No alt text" : "Alt text"}
+                        </span>
+                        <span className={`text-[10px] tabular-nums ${value.length > 125 ? "text-rose-600" : "text-slate-400"}`}>{value.length}/125</span>
+                      </div>
+                      <textarea
+                        value={value}
+                        onChange={(e) => setAltDrafts((d) => ({ ...d, [img.id]: e.target.value }))}
+                        rows={3}
+                        placeholder="Describe the photo: product, colour, view"
+                        className={`w-full resize-none rounded-lg border px-2 py-1 text-[11px] leading-snug outline-none focus:border-teal-400 ${empty ? "border-rose-200 bg-rose-50/40" : "border-slate-200"}`}
+                      />
+                      <div className="mt-1 flex gap-1">
+                        <button type="button" onClick={() => generateAltInto(img)} disabled={!!generating[img.id] || !!bulk || !productInfo.name}
+                          title="Let AI look at the photo and write the alt text"
+                          className="flex-1 rounded-lg bg-violet-50 py-1 text-[11px] font-medium text-violet-700 hover:bg-violet-100 disabled:opacity-50">
+                          {generating[img.id] ? "Writing…" : "✨ AI"}
+                        </button>
+                        <button type="button" onClick={() => saveAlt(img.id).catch(() => {})} disabled={!dirty || savingAlt === img.id}
+                          className="flex-1 rounded-lg bg-teal-600 py-1 text-[11px] font-semibold text-white hover:bg-teal-500 disabled:bg-slate-100 disabled:text-slate-400">
+                          {savingAlt === img.id ? "Saving…" : dirty ? "Save" : "Saved"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
                 {/* Which colourway this photo shows. The storefront switches the
                     gallery to it when the customer picks that colour. */}
                 <select
