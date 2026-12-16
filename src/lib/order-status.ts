@@ -20,6 +20,12 @@
 export const ORDER_STATUSES = [
   'pending',
   'verification_required',
+  /**
+   * A partial-payment order that has not had its bKash advance approved yet.
+   * Open, not revenue; holds its stock like any other placed order and is
+   * cancelled automatically if nothing is paid by its deadline.
+   */
+  'awaiting_payment',
   'confirmed',
   'processing',
   'shipped',
@@ -39,6 +45,7 @@ export type OrderStatus = (typeof ORDER_STATUSES)[number];
 export const ORDER_STATUS_LABEL: Record<OrderStatus, string> = {
   pending: 'Pending',
   verification_required: 'Verification Required',
+  awaiting_payment: 'Waiting for Payment',
   confirmed: 'Confirmed',
   processing: 'Processing',
   shipped: 'Shipped',
@@ -70,6 +77,10 @@ export const LEGACY_STATUS_ALIASES: Record<string, OrderStatus> = {
   done: 'delivered',
   new: 'pending',
   unverified: 'verification_required',
+  // The customer-facing names, so an admin typing what the customer sees works.
+  waiting_for_confirm: 'pending',
+  waiting_for_payment: 'awaiting_payment',
+  approved: 'confirmed',
 };
 
 /**
@@ -103,6 +114,10 @@ export const PAYMENT_STATUSES = [
   'refunded',
   'partially_refunded',
   'failed',
+  /** The customer has submitted a bKash TrxID and an admin has not checked it yet. */
+  'verifying',
+  /** The last submitted payment was checked and turned down; the customer may pay again. */
+  'rejected',
 ] as const;
 export type PaymentStatus = (typeof PAYMENT_STATUSES)[number];
 
@@ -114,6 +129,8 @@ export const PAYMENT_STATUS_LABEL: Record<PaymentStatus, string> = {
   refunded: 'Refunded',
   partially_refunded: 'Partially Refunded',
   failed: 'Payment Failed',
+  verifying: 'Verifying Payment',
+  rejected: 'Payment Rejected',
 };
 
 // ── Fulfilment: where the goods physically are ──────────────────────────────
@@ -227,6 +244,46 @@ export function fulfillmentForStatus(status: OrderStatus): FulfillmentStatus | n
   }
 }
 
+/**
+ * Once goods have reached the customer the order cannot go back to an earlier
+ * step through the normal status buttons. Moving a Delivered order back to
+ * Shipped, Processing or Cancelled would put the pair back into stock while it
+ * is actually on the customer's feet.
+ *
+ *   Delivered → only Refunded (money back, goods kept). Goods coming back go
+ *               through the Return flow, which asks whether they are sellable.
+ *   Returned  → only Refunded.
+ *   Refunded  → nothing here (a later physical return uses the Return flow).
+ *
+ * A Delivered order marked by mistake is corrected with "Undo delivery",
+ * which needs a reason and is recorded.
+ */
+export const AFTER_DELIVERY_STATUSES: OrderStatus[] = ['delivered', 'returned', 'refunded'];
+
+export function canMoveStatus(from: unknown, to: unknown): boolean {
+  const f = statusOf(from);
+  const t = normalizeStatus(to);
+  if (!t) return false;
+  if (f === t) return true;
+  switch (f) {
+    case 'delivered': return t === 'refunded';
+    case 'returned': return t === 'refunded';
+    case 'refunded': return false;
+    default: return true;
+  }
+}
+
+export function explainStatusMove(from: unknown, to: unknown): string {
+  const f = statusOf(from);
+  const t = normalizeStatus(to);
+  const fl = ORDER_STATUS_LABEL[f];
+  const tl = t ? ORDER_STATUS_LABEL[t] : String(to);
+  if (f === 'delivered') {
+    return `This order is already Delivered, so it cannot be moved to ${tl}. Use Return / Refund, or "Undo delivery" if it was marked Delivered by mistake.`;
+  }
+  return `A ${fl} order cannot be moved to ${tl}. Use the Return / Refund section instead.`;
+}
+
 /** Statuses that must not be set without the admin giving a reason. */
 export const REASON_REQUIRED_STATUSES: OrderStatus[] = ['cancelled', 'fake', 'duplicate'];
 
@@ -239,7 +296,7 @@ export const REASON_REQUIRED_STATUSES: OrderStatus[] = ['cancelled', 'fake', 'du
 export const VOID_STATUSES: OrderStatus[] = ['fake', 'duplicate', 'test', 'failed'];
 
 /** Placed, real, not yet acted on. */
-export const OPEN_STATUSES: OrderStatus[] = ['pending', 'verification_required'];
+export const OPEN_STATUSES: OrderStatus[] = ['pending', 'verification_required', 'awaiting_payment'];
 
 /** Real and moving, but the money is not in hand. */
 export const PIPELINE_STATUSES: OrderStatus[] = ['confirmed', 'processing', 'shipped'];
@@ -270,8 +327,10 @@ export type OrderLike = {
   status?: unknown;
   created_at?: string | Date;
   refund_amount?: unknown;
-  /** Cash actually in hand. For COD this lands when the courier settles. */
+  /** Gross cash the customer handed over. For COD the courier collects it. */
   amount_paid?: unknown;
+  /** What the courier kept out of that before remitting to the shop. */
+  delivery_charge_paid?: unknown;
   payment_status?: unknown;
 };
 
@@ -281,6 +340,7 @@ export type OrderSummary = {
     real: number;
     pending: number;
     verificationRequired: number;
+    awaitingPayment: number;
     confirmed: number;
     processing: number;
     shipped: number;
@@ -311,6 +371,15 @@ export type OrderSummary = {
     collectedRevenue: number;
     /** Delivered sales still waiting on the courier to settle. */
     uncollectedDeliveredValue: number;
+    /** Delivery fees the couriers kept out of what they collected. */
+    courierCharges: number;
+    /**
+     * What actually reached the shop: collected less the couriers' cut.
+     *
+     * This is the figure to trust when asking "how much money do we have".
+     * Collected Revenue is what customers paid; this is what survived the trip.
+     */
+    netCollected: number;
     refundAmount: number;
     returnLoss: number;
     cancelledValue: number;
@@ -357,6 +426,7 @@ export function summariseOrders(orders: OrderLike[]): OrderSummary {
   let deliveredSales = 0;
   let collectedRevenue = 0;
   let uncollectedDeliveredValue = 0;
+  let courierCharges = 0;
   let refundAmount = 0;
   let returnLoss = 0;
   let cancelledValue = 0;
@@ -385,6 +455,7 @@ export function summariseOrders(orders: OrderLike[]): OrderSummary {
     // was prepaid still took the customer's money.
     const paid = n(o?.amount_paid);
     collectedRevenue += paid;
+    courierCharges += n(o?.delivery_charge_paid);
 
     if (REVENUE_STATUSES.includes(s)) {
       deliveredSales += total;
@@ -401,6 +472,7 @@ export function summariseOrders(orders: OrderLike[]): OrderSummary {
       real,
       pending: count.pending,
       verificationRequired: count.verification_required,
+      awaitingPayment: count.awaiting_payment,
       confirmed: count.confirmed,
       processing: count.processing,
       shipped: count.shipped,
@@ -420,6 +492,8 @@ export function summariseOrders(orders: OrderLike[]): OrderSummary {
       deliveredSales: round2(deliveredSales),
       collectedRevenue: round2(collectedRevenue),
       uncollectedDeliveredValue: round2(uncollectedDeliveredValue),
+      courierCharges: round2(courierCharges),
+      netCollected: round2(collectedRevenue - courierCharges),
       refundAmount: round2(refundAmount),
       returnLoss: round2(returnLoss),
       cancelledValue: round2(cancelledValue),

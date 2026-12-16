@@ -15,7 +15,7 @@ type Product = {
   is_published?: boolean
   category?: { name?: string; slug?: string } | null
   media?: { media_url: string; is_primary: boolean; media_type?: string; alt_text?: string | null }[]
-  variants?: { price: number; sale_price?: number | null; stock_qty?: number; reserved_qty?: number }[]
+  variants?: { price: number; offer_price?: number | null; stock_qty?: number; reserved_qty?: number }[]
 }
 
 /**
@@ -40,7 +40,7 @@ const LOW_STOCK_THRESHOLD = 6
 
 function cardPrice(p: Product): number {
   if (p.variants && p.variants.length > 0) {
-    return Math.min(...p.variants.map((v) => v.sale_price ?? v.price))
+    return Math.min(...p.variants.map((v) => v.offer_price ?? v.price))
   }
   return p.price ?? 0
 }

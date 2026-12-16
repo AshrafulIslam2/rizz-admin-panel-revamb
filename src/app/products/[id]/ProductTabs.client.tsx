@@ -10,6 +10,7 @@ import {
 } from "@/lib/printer";
 import { CLIENT_API_BASE } from "@/lib/api-base";
 import { slugify, slugifyWhileTyping } from "@/lib/slug";
+import { BASE_SIZE, GENERATED_SIZES, planSizeVariants } from "@/lib/variant-generate";
 
 const API = CLIENT_API_BASE;
 
@@ -149,7 +150,7 @@ const TABS = [
   { id: "basic",        label: "Basic Info" },
   { id: "category",     label: "Categories" },
   { id: "variants",     label: "Variants" },
-  { id: "price",        label: "Price & Discount" },
+  { id: "price",        label: "Price" },
   { id: "tags",         label: "Tags" },
   { id: "seo",          label: "SEO" },
   { id: "translations", label: "🌐 Translations" },
@@ -218,7 +219,12 @@ async function api(path: string, method = "GET", body?: unknown) {
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!r.ok) throw new Error(`${method} ${path} → ${r.status}`);
+  if (!r.ok) {
+    // Prefer the server's own words ("Set the Regular Price first…").
+    const d = await r.json().catch(() => null);
+    const m = Array.isArray(d?.message) ? d.message.join(", ") : d?.message;
+    throw new Error(typeof m === "string" && m ? m : `${method} ${path} → ${r.status}`);
+  }
   return r.json();
 }
 
@@ -518,9 +524,9 @@ function CategoryTab({ productId, initial }: { productId: string; initial: Recor
 
 // ─── Variants ────────────────────────────────────────────────────────────────
 
-type Variant = { id?: string; size: string; color: string; price: string; salePrice?: string; productionPrice?: string; stock: string };
+type Variant = { id?: string; size: string; color: string; price: string; productionPrice?: string; stock: string; custom: boolean };
 
-type VariantEdit = { size: string; color: string; price: string; sale_price: string; production_price: string; stock_qty: string };
+type VariantEdit = { size: string; color: string; price: string; production_price: string; stock_qty: string };
 
 // ─── Printer Panel ───────────────────────────────────────────────────────────
 
@@ -571,8 +577,8 @@ function PrinterPanel({ variants, productName }: { variants: any[]; productName?
       width_mm, height_mm,
       product_name: productName ?? "RIZZ",
       variant_name: `${v.attributes?.size ?? v.size ?? ""} / ${v.attributes?.color ?? v.color ?? ""}`,
+      // Labels carry the regular price; campaign prices are temporary.
       price: v.price,
-      sale_price: v.sale_price ?? undefined,
       sku: v.sku,
       barcode: v.barcode ?? v.sku,
       show_qr: showQr,
@@ -677,11 +683,13 @@ function PrinterPanel({ variants, productName }: { variants: any[]; productName?
 
 function VariantsTab({ productId, productName }: { productId: string; productName?: string }) {
   const [variants, setVariants] = useState<any[]>([]);
-  const [draft, setDraft] = useState<Variant>({ size: "39", color: "Tan", price: "", salePrice: "", productionPrice: "", stock: "0" });
+  const [product, setProduct] = useState<{ price: number | null; production_price: number | null } | null>(null);
+  const [draft, setDraft] = useState<Variant>({ size: "39", color: "Tan", price: "", productionPrice: "", stock: "0", custom: false });
   const [edits, setEdits] = useState<Record<string, VariantEdit>>({});
   const [savingRow, setSavingRow] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [genProgress, setGenProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Values this product's own variants already use, so they stay selectable
   // even if they were later removed from the configured option list.
@@ -700,36 +708,47 @@ function VariantsTab({ productId, productName }: { productId: string; productNam
       size: String(v.attributes?.size ?? v.size ?? ""),
       color: String(v.attributes?.color ?? v.color ?? ""),
       price: String(v.price ?? ""),
-      sale_price: String(v.sale_price ?? ""),
       production_price: String(v.production_price ?? ""),
       stock_qty: String(v.stock_qty ?? v.stock ?? 0),
     };
   }
 
-  useEffect(() => {
-    fetch(`${API}/products/${productId}/variants`, { cache: "no-store" })
-      .then((r) => r.ok ? r.json() : [])
-      .then((d) => {
-        const list = Array.isArray(d) ? d : d?.variants ?? [];
-        setVariants(list);
-        const init: Record<string, VariantEdit> = {};
-        list.forEach((v: any) => { if (v.id) init[v.id] = toEdit(v); });
-        setEdits(init);
-      })
-      .catch(() => {});
+  const loadAll = useCallback(async () => {
+    try {
+      const [p, list] = await Promise.all([
+        fetch(`${API}/products/${productId}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
+        fetch(`${API}/products/${productId}/variants`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : [])),
+      ]);
+      if (p) setProduct({ price: p.price ?? null, production_price: p.production_price ?? null });
+      const rows = Array.isArray(list) ? list : list?.variants ?? [];
+      setVariants(rows);
+      const init: Record<string, VariantEdit> = {};
+      rows.forEach((v: any) => { if (v.id) init[v.id] = toEdit(v); });
+      setEdits(init);
+    } catch { /* keep what is on screen */ }
   }, [productId]);
 
+  useEffect(() => { loadAll(); }, [loadAll]);
+
+  const productPrice = product?.price ?? null;
+  const productCost = product?.production_price ?? null;
+
+  function replaceVariant(updated: any) {
+    setVariants((vs) => vs.map((v) => (v.id === updated.id ? { ...v, ...updated } : v)));
+    setEdits((ed) => ({ ...ed, [updated.id]: toEdit(updated) }));
+  }
+
   async function addVariant() {
-    if (!draft.price) { setMsg({ text: "Price is required.", ok: false }); return; }
+    if (!draft.custom && !productPrice) { setMsg({ text: "Set the Regular Price in the Price tab first (or tick Own price).", ok: false }); return; }
+    if (draft.custom && !draft.price) { setMsg({ text: "Enter this variant's own price.", ok: false }); return; }
     setSaving(true); setMsg(null);
     try {
-      const variantName = `${draft.size} / ${draft.color}`;
       const created = await api(`/products/${productId}/variants`, "POST", {
         sku: `RIZZ-${productId.slice(-6)}-${draft.size}-${draft.color.replace(/\s+/g, "")}-${Date.now()}`,
-        variant_name: variantName,
-        price: Number(draft.price),
-        sale_price: draft.salePrice ? Number(draft.salePrice) : null,
-        production_price: draft.productionPrice ? Number(draft.productionPrice) : null,
+        variant_name: `${draft.size} / ${draft.color}`,
+        // Left out = follow the product's prices.
+        ...(draft.custom && draft.price ? { price: Number(draft.price) } : {}),
+        ...(draft.custom && draft.productionPrice ? { production_price: Number(draft.productionPrice) } : {}),
         stock_qty: Number(draft.stock),
         attributes: { size: draft.size, color: draft.color },
         is_default: false,
@@ -738,31 +757,91 @@ function VariantsTab({ productId, productName }: { productId: string; productNam
       setVariants((v) => [...v, created]);
       setEdits((e) => ({ ...e, [created.id]: toEdit(created) }));
       setMsg({ text: "Variant added.", ok: true });
-      setDraft({ size: "39", color: "Tan", price: "", salePrice: "", productionPrice: "", stock: "0" });
-    } catch {
-      setMsg({ text: "Failed. Check API.", ok: false });
+      setDraft((d) => ({ ...d, price: "", productionPrice: "", stock: "0", custom: false }));
+    } catch (e: any) {
+      setMsg({ text: e?.message || "Failed. Check API.", ok: false });
     } finally { setSaving(false); }
   }
 
   async function saveVariant(id: string) {
     const e = edits[id];
-    if (!e) return;
+    const v = variants.find((x) => x.id === id);
+    if (!e || !v) return;
+    const before = toEdit(v);
     setSavingRow(id); setMsg(null);
     try {
-      const updated = await api(`/products/${productId}/variants/${id}`, "PATCH", {
-        price: Number(e.price),
-        sale_price: e.sale_price ? Number(e.sale_price) : null,
-        production_price: e.production_price ? Number(e.production_price) : null,
+      // Only send a price that was actually changed, so saving stock alone
+      // never turns a following variant into an own-price one.
+      const body: Record<string, unknown> = {
         stock_qty: Number(e.stock_qty),
         attributes: { size: e.size, color: e.color },
         variant_name: `${e.size} / ${e.color}`,
-      });
-      setVariants((vs) => vs.map((v) => v.id === id ? updated : v));
-      setEdits((ed) => ({ ...ed, [id]: toEdit(updated) }));
+      };
+      if (e.price !== before.price) body.price = Number(e.price);
+      if (e.production_price !== before.production_price) body.production_price = e.production_price === "" ? null : Number(e.production_price);
+      replaceVariant(await api(`/products/${productId}/variants/${id}`, "PATCH", body));
       setMsg({ text: "Variant updated.", ok: true });
-    } catch {
-      setMsg({ text: "Failed to update variant. Check API.", ok: false });
+    } catch (err: any) {
+      setMsg({ text: err?.message || "Failed to update variant. Check API.", ok: false });
     } finally { setSavingRow(null); }
+  }
+
+  async function resetToProduct(id: string, what: "price" | "cost") {
+    setSavingRow(id); setMsg(null);
+    try {
+      replaceVariant(await api(`/products/${productId}/variants/${id}`, "PATCH",
+        what === "price" ? { follow_product_price: true } : { follow_product_cost: true }));
+      setMsg({ text: what === "price" ? "Now follows the product price." : "Now follows the product production price.", ok: true });
+    } catch (err: any) {
+      setMsg({ text: err?.message || "Reset failed.", ok: false });
+    } finally { setSavingRow(null); }
+  }
+
+  // Rows with unsaved edits on screen: their saved values are out of date.
+  const dirtyIds = variants
+    .filter((v) => v.id && edits[v.id] && JSON.stringify(edits[v.id]) !== JSON.stringify(toEdit(v)))
+    .map((v) => v.id as string);
+  const sizePlan = planSizeVariants(variants, dirtyIds);
+
+  /**
+   * Create sizes 40–44 for every colour from its size-39 row. One request at
+   * a time, so nothing races; pairs that already exist are never duplicated.
+   */
+  async function generateSizes() {
+    const todo = sizePlan.toCreate;
+    if (!todo.length) return;
+    if (!confirm(
+      `Create ${todo.length} variant(s) for ${sizePlan.readyColors.length} colour(s)?\n\n` +
+      `Sizes ${GENERATED_SIZES[0]}–${GENERATED_SIZES[GENERATED_SIZES.length - 1]} get each colour's size ${BASE_SIZE} stock. ` +
+      `Prices follow the product, unless that colour's size ${BASE_SIZE} has its own price.`,
+    )) return;
+
+    setMsg(null);
+    setGenProgress({ done: 0, total: todo.length });
+    let made = 0;
+    try {
+      for (const n of todo) {
+        const created = await api(`/products/${productId}/variants`, "POST", {
+          sku: `RIZZ-${productId.slice(-6)}-${n.size}-${n.color.replace(/\s+/g, "")}-${Date.now()}`,
+          variant_name: `${n.size} / ${n.color}`,
+          ...(n.price !== null ? { price: n.price } : {}),
+          ...(n.production_price !== null ? { production_price: n.production_price } : {}),
+          stock_qty: n.stock_qty,
+          attributes: { size: n.size, color: n.color },
+          is_default: false,
+          status: "ACTIVE",
+        });
+        made++;
+        setVariants((v) => [...v, created]);
+        setEdits((e) => ({ ...e, [created.id]: toEdit(created) }));
+        setGenProgress({ done: made, total: todo.length });
+      }
+      setMsg({ text: `Created ${made} variant(s). Check the table — you can still edit any row.`, ok: true });
+    } catch {
+      setMsg({ text: `Stopped after ${made} of ${todo.length}. Click Generate again to finish the rest — nothing is duplicated.`, ok: false });
+    } finally {
+      setGenProgress(null);
+    }
   }
 
   async function deleteVariant(id: string) {
@@ -773,19 +852,34 @@ function VariantsTab({ productId, productName }: { productId: string; productNam
     } catch { setMsg({ text: "Delete failed.", ok: false }); }
   }
 
+  const inputCls = (own: boolean, cost = false) =>
+    `w-24 rounded-lg border px-2 py-1 text-sm outline-none ${
+      own ? "border-amber-300 bg-amber-50 focus:border-amber-500" : cost ? "border-amber-200 focus:border-amber-400" : "border-slate-200 focus:border-teal-400"
+    }`;
+
   return (
     <div className="space-y-5">
       {msg && <Msg text={msg.text} ok={msg.ok} />}
       <PrinterPanel variants={variants} productName={productName} />
-      <p className="text-xs text-slate-400">
-        The storefront always shows the <strong>lowest price across these variants</strong> on product cards. Set a
-        Sale Price on any variant to discount it — the card and product page automatically reflect whichever variant is cheapest.
-      </p>
+
+      <div className={`rounded-xl border px-4 py-3 text-sm ${productPrice ? "border-slate-200 bg-slate-50 text-slate-700" : "border-amber-300 bg-amber-50 text-amber-900"}`}>
+        {productPrice ? (
+          <>
+            Product price: <b>৳{productPrice.toLocaleString()}</b>
+            {productCost !== null && <> · Production: <b>৳{productCost.toLocaleString()}</b></>}
+            <span className="text-slate-500"> — variants follow these (from the Price tab) unless you give one its own. Discounts are set in </span>
+            <a href="/campaigns" className="font-semibold text-teal-700 hover:underline">Campaigns</a>.
+          </>
+        ) : (
+          <>Set the <b>Regular Price</b> in the Price tab first — new variants take their price from it.</>
+        )}
+      </div>
+
       {variants.length > 0 && (
-        <div className="rounded-xl border border-slate-200 overflow-hidden">
+        <div className="overflow-x-auto rounded-xl border border-slate-200">
           <table className="w-full text-sm">
             <thead className="bg-slate-50 border-b border-slate-200">
-              <tr>{["Size", "Color", "Price (৳)", "Sale Price (৳)", "Production Cost (৳)", "Stock", "Reserved", "Available", ""].map((h) => (
+              <tr>{["Size", "Color", "Price (৳)", "Production Cost (৳)", "Campaign now", "Stock", "Reserved", "Available", ""].map((h) => (
                 <th key={h} className="px-4 py-2.5 text-left text-xs font-semibold uppercase text-slate-500">{h}</th>
               ))}</tr>
             </thead>
@@ -795,6 +889,8 @@ function VariantsTab({ productId, productName }: { productId: string; productNam
                 const rowEdit = edits[id] ?? toEdit(v);
                 const original = toEdit(v);
                 const dirty = !!v.id && JSON.stringify(rowEdit) !== JSON.stringify(original);
+                const ownPrice = !!v.price_override;
+                const ownCost = !!v.cost_override;
                 return (
                   <tr key={id}>
                     <td className="px-4 py-2.5">
@@ -816,31 +912,36 @@ function VariantsTab({ productId, productName }: { productId: string; productNam
                       </select>
                     </td>
                     <td className="px-4 py-2.5">
-                      <input
-                        type="number"
-                        value={rowEdit.price}
+                      <input type="number" value={rowEdit.price} className={inputCls(ownPrice)}
                         onChange={(e) => setEdits((ed) => ({ ...ed, [id]: { ...rowEdit, price: e.target.value } }))}
-                        className="w-24 rounded-lg border border-slate-200 px-2 py-1 text-sm outline-none focus:border-teal-400"
-                      />
+                        title={ownPrice ? "This variant has its own price" : "Follows the product price — type to give it its own"} />
+                      <div className="mt-0.5 text-[10px]">
+                        {ownPrice ? (
+                          <button type="button" disabled={savingRow === id} onClick={() => resetToProduct(id, "price")} className="font-semibold text-amber-700 hover:underline">
+                            Own price · Reset to product
+                          </button>
+                        ) : <span className="text-slate-400">Product price</span>}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5">
-                      <input
-                        type="number"
-                        placeholder="—"
-                        value={rowEdit.sale_price}
-                        onChange={(e) => setEdits((ed) => ({ ...ed, [id]: { ...rowEdit, sale_price: e.target.value } }))}
-                        className="w-24 rounded-lg border border-slate-200 px-2 py-1 text-sm outline-none focus:border-teal-400"
-                      />
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <input
-                        type="number"
-                        placeholder="—"
-                        value={rowEdit.production_price}
+                      <input type="number" placeholder="—" value={rowEdit.production_price} className={inputCls(ownCost, true)}
                         onChange={(e) => setEdits((ed) => ({ ...ed, [id]: { ...rowEdit, production_price: e.target.value } }))}
-                        className="w-24 rounded-lg border border-amber-200 px-2 py-1 text-sm outline-none focus:border-amber-400"
-                        title="Production / manufacturing cost — used for profit calculation"
-                      />
+                        title="Production / manufacturing cost — used for profit calculation" />
+                      <div className="mt-0.5 text-[10px]">
+                        {ownCost ? (
+                          <button type="button" disabled={savingRow === id} onClick={() => resetToProduct(id, "cost")} className="font-semibold text-amber-700 hover:underline">
+                            Own cost · Reset to product
+                          </button>
+                        ) : <span className="text-slate-400">Product cost</span>}
+                      </div>
+                    </td>
+                    <td className="px-4 py-2.5 text-xs">
+                      {v.offer_price != null ? (
+                        <span className="text-emerald-700" title={v.offer_campaign?.name}>
+                          <b>৳{Number(v.offer_price).toLocaleString()}</b>
+                          <span className="block max-w-[9rem] truncate text-[10px] text-slate-500">{v.offer_campaign?.name}</span>
+                        </span>
+                      ) : <span className="text-slate-300">—</span>}
                     </td>
                     <td className="px-4 py-2.5">
                       <input
@@ -851,30 +952,23 @@ function VariantsTab({ productId, productName }: { productId: string; productNam
                         title="Physical units on the shelf, including any already spoken for"
                       />
                     </td>
-                    {/* Reserved and Available are derived, never typed. Stock alone
-                        is misleading once orders start holding pairs. */}
+                    {/* Reserved and Available are derived, never typed. */}
                     <td className="px-4 py-2.5">
                       <span
                         className={`tabular-nums text-sm font-semibold ${(v.reserved_qty ?? 0) > 0 ? "text-amber-700" : "text-slate-300"}`}
-                        title="Held by confirmed or shipped orders — still on the shelf, but sold"
+                        title="Held by online orders — still on the shelf, but sold"
                       >
                         {v.reserved_qty ?? 0}
                       </span>
                     </td>
                     <td className="px-4 py-2.5">
                       {(() => {
-                        // NOT floored at zero on purpose. If two customers took
-                        // the last pair before anyone noticed, the shop needs to
-                        // see −1 and ring one of them, not a tidy 0.
+                        // Not floored at zero: an oversold pair must show as −1.
                         const available = (Number(v.stock_qty ?? 0)) - (Number(v.reserved_qty ?? 0));
                         return (
                           <span
                             className={`tabular-nums text-sm font-bold ${available < 0 ? "text-red-700" : available === 0 ? "text-rose-600" : "text-slate-900"}`}
-                            title={
-                              available < 0
-                                ? "Oversold — more units are reserved than are on the shelf"
-                                : "Stock minus reserved — what you can actually still sell"
-                            }
+                            title={available < 0 ? "Oversold — more units are reserved than are on the shelf" : "Stock minus reserved — what you can actually still sell"}
                           >
                             {available}
                             {available < 0 && <span className="ml-1 text-[10px] font-semibold uppercase">oversold</span>}
@@ -897,9 +991,48 @@ function VariantsTab({ productId, productName }: { productId: string; productNam
           </table>
         </div>
       )}
+
+      {/* Size run from size 39 — the manual Add Variant below still works as before. */}
+      <div className="rounded-xl border border-violet-200 bg-violet-50 p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-violet-900">
+              Generate sizes {GENERATED_SIZES[0]}–{GENERATED_SIZES[GENERATED_SIZES.length - 1]} from size {BASE_SIZE}
+            </p>
+            <p className="mt-0.5 text-xs text-violet-800/80">
+              Add one size {BASE_SIZE} row per colour with its stock, then click. Each colour gets sizes{" "}
+              {GENERATED_SIZES.join(", ")} with the same stock. Prices follow the product (or that colour&apos;s own size {BASE_SIZE} price). Sizes that already exist are skipped.
+            </p>
+            <p className="mt-2 text-xs font-semibold text-violet-900">
+              {sizePlan.toCreate.length > 0
+                ? `Ready: ${sizePlan.readyColors.length} colour(s) → ${sizePlan.toCreate.length} new variant(s)`
+                : sizePlan.readyColors.length > 0
+                  ? "All sizes already exist for the ready colours."
+                  : `No colour has a complete size ${BASE_SIZE} row yet.`}
+              {sizePlan.alreadyThere > 0 && <span className="font-normal text-violet-800/70"> · {sizePlan.alreadyThere} already there</span>}
+            </p>
+            {sizePlan.skipped.length > 0 && (
+              <ul className="mt-1 space-y-0.5 text-[11px] text-amber-800">
+                {sizePlan.skipped.map((s) => (
+                  <li key={s.color}>⚠ {s.color}: {s.reason}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={generateSizes}
+            disabled={!!genProgress || sizePlan.toCreate.length === 0}
+            className="shrink-0 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+          >
+            {genProgress ? `Creating ${genProgress.done}/${genProgress.total}…` : `⚡ Generate ${sizePlan.toCreate.length || ""} variants`}
+          </button>
+        </div>
+      </div>
+
       <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-4">
         <p className="text-sm font-semibold text-slate-700">Add Variant</p>
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-3 sm:grid-cols-3">
           <div>
             <p className={lbl}>Size</p>
             <select value={draft.size} onChange={(e) => setDraft((d) => ({ ...d, size: e.target.value }))} className={field}>
@@ -913,23 +1046,28 @@ function VariantsTab({ productId, productName }: { productId: string; productNam
             </select>
           </div>
           <div>
-            <p className={lbl}>Price (BDT)</p>
-            <input type="number" value={draft.price} onChange={(e) => setDraft((d) => ({ ...d, price: e.target.value }))} placeholder="4500" className={field} />
-          </div>
-          <div>
-            <p className={lbl}>Sale Price (BDT, optional)</p>
-            <input type="number" value={draft.salePrice} onChange={(e) => setDraft((d) => ({ ...d, salePrice: e.target.value }))} placeholder="3999" className={field} />
-          </div>
-          <div>
-            <p className={lbl}>Production Cost (BDT, optional)</p>
-            <input type="number" value={draft.productionPrice} onChange={(e) => setDraft((d) => ({ ...d, productionPrice: e.target.value }))} placeholder="1800" className={field + " border-amber-200 focus:border-amber-400"} />
-            <p className="mt-1 text-[11px] text-slate-400">Manufacturing cost — used to calculate profit on dashboard.</p>
-          </div>
-          <div>
             <p className={lbl}>Stock Qty</p>
             <input type="number" value={draft.stock} onChange={(e) => setDraft((d) => ({ ...d, stock: e.target.value }))} placeholder="10" className={field} />
           </div>
         </div>
+        <label className="flex items-center gap-2 text-sm text-slate-700">
+          <input type="checkbox" checked={draft.custom} onChange={(e) => setDraft((d) => ({ ...d, custom: e.target.checked }))} />
+          Own price for this variant (e.g. a bigger size)
+          {!draft.custom && productPrice && <span className="text-xs text-slate-400">— otherwise ৳{productPrice.toLocaleString()} from the product</span>}
+        </label>
+        {draft.custom && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <p className={lbl}>Price (BDT)</p>
+              <input type="number" value={draft.price} onChange={(e) => setDraft((d) => ({ ...d, price: e.target.value }))} placeholder={productPrice ? String(productPrice) : "1850"} className={field} />
+            </div>
+            <div>
+              <p className={lbl}>Production Cost (BDT, optional)</p>
+              <input type="number" value={draft.productionPrice} onChange={(e) => setDraft((d) => ({ ...d, productionPrice: e.target.value }))} placeholder={productCost ? String(productCost) : "950"} className={field + " border-amber-200 focus:border-amber-400"} />
+              <p className="mt-1 text-[11px] text-slate-400">Blank = the product&apos;s production price.</p>
+            </div>
+          </div>
+        )}
         <button onClick={addVariant} disabled={saving} className="rounded-xl bg-slate-950 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50">
           {saving ? "Adding…" : "+ Add Variant"}
         </button>
@@ -938,65 +1076,113 @@ function VariantsTab({ productId, productName }: { productId: string; productNam
   );
 }
 
-// ─── Price & Discount ────────────────────────────────────────────────────────
+// ─── Price ───────────────────────────────────────────────────────────────────
 
+/**
+ * The product's Regular and Production Price. Every variant follows these
+ * unless it has its own. Discounts are never set here — only in Campaigns.
+ */
 function PriceTab({ productId, initial }: { productId: string; initial: Record<string, unknown> }) {
   const [form, setForm] = useState({
     price: String(initial.price ?? ""),
-    compare_at_price: String(initial.compare_at_price ?? ""),
-    sale_price: String(initial.sale_price ?? ""),
+    production_price: String(initial.production_price ?? ""),
   });
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [variants, setVariants] = useState<any[]>([]);
+  const [history, setHistory] = useState<any[]>([]);
 
-  function set(k: keyof typeof form, v: string) { setForm((f) => ({ ...f, [k]: v })); }
+  const load = useCallback(() => {
+    fetch(`${API}/products/${productId}/variants`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : [])).then((d) => setVariants(Array.isArray(d) ? d : [])).catch(() => {});
+    fetch(`${API}/products/${productId}/price-history`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : [])).then((d) => setHistory(Array.isArray(d) ? d : [])).catch(() => {});
+  }, [productId]);
+  useEffect(() => { load(); }, [load]);
 
   async function save(e: React.FormEvent) {
-    e.preventDefault(); setSaving(true); setMsg(null);
+    e.preventDefault();
+    if (!(Number(form.price) > 0)) { setMsg({ text: "Regular Price must be more than zero.", ok: false }); return; }
+    setSaving(true); setMsg(null);
     try {
       await api(`/products/${productId}`, "PATCH", {
-        price: form.price ? Number(form.price) : undefined,
-        compare_at_price: form.compare_at_price ? Number(form.compare_at_price) : undefined,
-        sale_price: form.sale_price ? Number(form.sale_price) : undefined,
+        price: Number(form.price),
+        production_price: form.production_price === "" ? undefined : Number(form.production_price),
       });
-      setMsg({ text: "Pricing saved.", ok: true });
-    } catch {
-      setMsg({ text: "Failed. Check API.", ok: false });
+      setMsg({ text: "Saved. Variants that follow the product now use these prices; variants with their own price are unchanged.", ok: true });
+      load();
+    } catch (err: any) {
+      setMsg({ text: err?.message || "Failed. Check API.", ok: false });
     } finally { setSaving(false); }
   }
 
-  const discount = form.compare_at_price && form.price
-    ? Math.round((1 - Number(form.price) / Number(form.compare_at_price)) * 100) : 0;
+  const price = Number(form.price) || 0;
+  const cost = form.production_price === "" ? null : Number(form.production_price);
+  const margin = price > 0 && cost !== null ? price - cost : null;
+  const ownPrice = variants.filter((v) => v.price_override).length;
+  const ownCost = variants.filter((v) => v.cost_override).length;
+  const inCampaign = variants.filter((v) => v.offer_price != null).length;
+  const FIELD_LABEL: Record<string, string> = { price: "Regular price", production_price: "Production price", price_override: "Own price", cost_override: "Own cost" };
+  const variantName = (id: string | null) => {
+    const v = variants.find((x) => x.id === id);
+    return v ? `${v.attributes?.color ?? ""} ${v.attributes?.size ?? ""}`.trim() : "variant";
+  };
 
   return (
     <form onSubmit={save} className="space-y-5">
       {msg && <Msg text={msg.text} ok={msg.ok} />}
-      <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-        This is a <strong>fallback price</strong>, only shown when this product has no variants. If you&apos;ve added
-        Size/Color variants in the <strong>Variants</strong> tab, the storefront always shows the lowest variant price
-        (and any per-variant sale price) instead — set discounts there for variant-based products.
-      </div>
-      <div className="grid gap-4 sm:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-2">
         <div>
-          <p className={lbl}>Base Price (BDT)</p>
-          <input type="number" value={form.price} onChange={(e) => set("price", e.target.value)} placeholder="4500" className={field} />
+          <p className={lbl}>Regular Price (BDT)</p>
+          <input type="number" value={form.price} onChange={(e) => setForm((f) => ({ ...f, price: e.target.value }))} placeholder="1850" className={field} />
+          <p className="mt-1 text-xs text-slate-400">What every variant sells for, unless it has its own price.</p>
         </div>
         <div>
-          <p className={lbl}>Compare-at Price</p>
-          <input type="number" value={form.compare_at_price} onChange={(e) => set("compare_at_price", e.target.value)} placeholder="5500" className={field} />
-          <p className="mt-1 text-xs text-slate-400">Crossed-out original price.</p>
-        </div>
-        <div>
-          <p className={lbl}>Sale Price</p>
-          <input type="number" value={form.sale_price} onChange={(e) => set("sale_price", e.target.value)} placeholder="3999" className={field} />
+          <p className={lbl}>Production Price (BDT)</p>
+          <input type="number" value={form.production_price} onChange={(e) => setForm((f) => ({ ...f, production_price: e.target.value }))} placeholder="950" className={field + " border-amber-200 focus:border-amber-400"} />
+          <p className="mt-1 text-xs text-slate-400">Cost per pair. Only admins see it — never the customer.</p>
         </div>
       </div>
-      {discount > 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-          Effective discount: <strong>{discount}% off</strong> vs compare-at price.
+
+      {margin !== null && (
+        <p className={`rounded-xl border px-4 py-3 text-sm ${margin > 0 ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-rose-200 bg-rose-50 text-rose-800"}`}>
+          Gross profit per pair at regular price: <b>৳{margin.toLocaleString()}</b>
+          {price > 0 && <> ({Math.round((margin / price) * 100)}%)</>}
+        </p>
+      )}
+
+      {variants.length > 0 && (
+        <p className="text-xs text-slate-500">
+          {variants.length} variants · {variants.length - ownPrice} follow this price · {ownPrice} with their own price
+          {ownCost > 0 && <> · {ownCost} with their own cost</>}
+          {inCampaign > 0 && <> · <span className="text-emerald-700">{inCampaign} in a campaign right now</span></>}
+        </p>
+      )}
+
+      <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
+        Discounts and offer prices are set only in <a href="/campaigns" className="font-semibold text-teal-700 hover:underline">Campaigns</a>.
+        A campaign never changes these prices — when it ends, the product is back at its Regular Price.
+      </div>
+
+      <SaveBtn saving={saving} label="Save Price" />
+
+      {history.length > 0 && (
+        <div className="rounded-xl border border-slate-200">
+          <p className="border-b border-slate-200 px-4 py-2 text-xs font-semibold uppercase text-slate-500">Price history</p>
+          <ul className="max-h-72 divide-y divide-slate-100 overflow-y-auto text-xs">
+            {history.slice(0, 50).map((h) => (
+              <li key={h.id} className="px-4 py-2">
+                <span className="font-semibold text-slate-800">
+                  {FIELD_LABEL[h.field] ?? h.field}{h.variant_id ? ` · ${variantName(h.variant_id)}` : ""}
+                </span>{" "}
+                <span className="text-slate-600">{h.from_value ?? "—"} → {h.to_value ?? "—"}</span>
+                {h.note && <span className="text-slate-400"> · {h.note}</span>}
+                <span className="block text-[10px] text-slate-400">{h.changed_by} · {new Date(h.created_at).toLocaleString("en-GB")}</span>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
-      <SaveBtn saving={saving} label="Save Pricing" />
     </form>
   );
 }

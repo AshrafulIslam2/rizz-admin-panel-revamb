@@ -3,6 +3,29 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useState, useEffect } from "react";
+import { CLIENT_API_BASE } from "@/lib/api-base";
+
+const VERIFY_HREF = "/payments/verification";
+
+/** How many bKash payments are waiting to be checked. Polled once a minute. */
+function PaymentBadge() {
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    let live = true;
+    const load = () =>
+      fetch(`${CLIENT_API_BASE}/order-payments/counts`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (live && d) setN(Number(d.verifying) || 0); })
+        .catch(() => {});
+    load();
+    const t = setInterval(load, 60_000);
+    return () => { live = false; clearInterval(t); };
+  }, []);
+  if (!n) return null;
+  return (
+    <span className="ml-auto rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-bold text-slate-950">{n}</span>
+  );
+}
 
 const NAV = [
   { label: "Dashboard", href: "/", icon: "⊞" },
@@ -14,6 +37,8 @@ const NAV = [
     section: "Commerce",
     items: [
       { label: "Orders", href: "/orders", icon: "◫" },
+      { label: "Payment Verification", href: VERIFY_HREF, icon: "✓" },
+      { label: "Payment Settings", href: "/payments/settings", icon: "৳" },
       { label: "Fake Order History", href: "/orders/fraud", icon: "⚠" },
       { label: "Checkout Leads", href: "/checkout-leads", icon: "☏" },
       { label: "Delivery", href: "/delivery", icon: "▣" },
@@ -120,6 +145,7 @@ function NavContent({
                 >
                   <span className="text-base">{sub.icon}</span>
                   {sub.label}
+                  {sub.href === VERIFY_HREF && <PaymentBadge />}
                 </Link>
               ))}
             </div>
@@ -265,6 +291,7 @@ export default function Sidebar() {
                   >
                     <span className="text-base">{sub.icon}</span>
                     {sub.label}
+                    {sub.href === VERIFY_HREF && <PaymentBadge />}
                   </Link>
                 ))}
               </div>

@@ -35,6 +35,7 @@ const API = CLIENT_API_BASE;
 const STATUS_COLORS: Record<string, string> = {
   pending: "bg-amber-50 text-amber-700 border-amber-200",
   verification_required: "bg-orange-50 text-orange-700 border-orange-200",
+  awaiting_payment: "bg-amber-100 text-amber-800 border-amber-300",
   confirmed: "bg-blue-50 text-blue-700 border-blue-200",
   processing: "bg-indigo-50 text-indigo-700 border-indigo-200",
   shipped: "bg-purple-50 text-purple-700 border-purple-200",
@@ -56,6 +57,8 @@ const PAYMENT_COLORS: Record<string, string> = {
   refunded: "bg-pink-50 text-pink-700 border-pink-200",
   partially_refunded: "bg-pink-50 text-pink-700 border-pink-200",
   failed: "bg-rose-50 text-rose-700 border-rose-200",
+  verifying: "bg-sky-50 text-sky-700 border-sky-200",
+  rejected: "bg-rose-50 text-rose-700 border-rose-200",
 };
 
 const taka = (n: unknown) => `৳${(Number(n) || 0).toLocaleString()}`;
@@ -131,7 +134,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   // Which reason dialog is open, if any.
-  const [dialog, setDialog] = useState<null | "fake" | "cancel">(null);
+  const [dialog, setDialog] = useState<null | "fake" | "cancel" | "undo">(null);
   const [reason, setReason] = useState("");
   const [reasonNote, setReasonNote] = useState("");
 
@@ -246,7 +249,12 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
   const nextReturnSteps = (RETURN_NEXT[returnState] ?? []) as (typeof RETURN_STATUSES)[number][];
   const refundable = Math.max(0, paid - (Number(order.refund_amount) || 0));
   const isVoid = ["fake", "duplicate", "test", "failed"].includes(status);
-  const isClosed = isVoid || status === "cancelled";
+  // After delivery the goods are with the customer: no going back through the
+  // normal buttons (the server refuses it too). Returns go through Return &
+  // Refund; a mistaken Delivered is corrected with Undo delivery.
+  const afterDelivery = ["delivered", "returned", "refunded"].includes(status);
+  const isClosed = isVoid || status === "cancelled" || afterDelivery;
+  const canUndoDelivery = status === "delivered" && returnState === "none" && !(Number(order.refund_amount) > 0);
 
   return (
     <div className="min-h-screen bg-slate-50 px-4 py-6 sm:px-6 lg:px-8">
@@ -258,6 +266,12 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
             <div>
               <h1 className="text-2xl font-semibold">{order.order_number ?? order.id}</h1>
               <p className="mt-1 text-sm text-slate-400">Placed {dt(order.created_at)}</p>
+              {order.tracking_code && (
+                <p className="mt-1 flex items-center gap-2 text-xs text-slate-400">
+                  Customer tracking code <span className="font-mono text-white">{order.tracking_code}</span>
+                  <CopyButton label="tracking code" text={order.tracking_code} />
+                </p>
+              )}
             </div>
             <div className="flex flex-wrap gap-2">
               <Badge text={ORDER_STATUS_LABEL[status]} className={STATUS_COLORS[status]} />
@@ -341,7 +355,13 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                 Cancel Order
               </button>
             )}
-            {!isVoid && (
+            {canUndoDelivery && (
+              <button type="button" disabled={busy} onClick={() => setDialog("undo")}
+                className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-sm font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-50">
+                Undo delivery
+              </button>
+            )}
+            {!isVoid && !afterDelivery && (
               <button type="button" disabled={busy} onClick={() => setDialog("fake")}
                 className="rounded-xl border border-red-300 bg-red-50 px-4 py-2 text-sm font-semibold text-red-700 transition hover:bg-red-100 disabled:opacity-50">
                 Mark as Fake
@@ -353,14 +373,47 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
               {order.is_archived ? "Restore" : "Archive"}
             </button>
           </div>
+          {afterDelivery && (
+            <p className="mt-3 text-[11px] text-amber-700">
+              This order is {ORDER_STATUS_LABEL[status]} — the goods are with the customer, so it cannot go back to an earlier
+              step. Use Return &amp; Refund below{canUndoDelivery ? ", or Undo delivery if it was marked Delivered by mistake" : ""}.
+            </p>
+          )}
           <p className="mt-3 text-[11px] text-slate-400">
             There is no delete button. Orders are cancelled, marked fake or archived — the history is what makes repeat
             fraud visible.
           </p>
         </div>
 
+        {/* ── Undo delivery: the only way back out of Delivered ── */}
+        {dialog === "undo" && (
+          <div className={`${card} border-2 border-amber-300`}>
+            <p className="text-sm font-bold text-slate-900">Undo delivery — back to Shipped</p>
+            <p className="mt-1 text-xs text-slate-500">
+              Only for an order marked Delivered by mistake. Stock goes back to reserved (still with the courier), the
+              change is recorded with your reason, and any payment already recorded stays as it is.
+            </p>
+            <div className="mt-3">
+              <p className={lbl}>Reason (required)</p>
+              <input value={reasonNote} onChange={(e) => setReasonNote(e.target.value)} className={input}
+                placeholder="e.g. Clicked Delivered on the wrong order" />
+            </div>
+            <div className="mt-4 flex gap-2">
+              <button type="button" disabled={busy || !reasonNote.trim()}
+                onClick={() => act("/undo-delivery", { reason: reasonNote.trim(), changed_by: "admin" }, "POST", "Delivery undone — order is back to Shipped.")}
+                className="rounded-xl bg-amber-600 px-4 py-2 text-sm font-bold text-white hover:bg-amber-500 disabled:opacity-40">
+                {busy ? "Working…" : "Confirm — Undo delivery"}
+              </button>
+              <button type="button" onClick={() => { setDialog(null); setReasonNote(""); }}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50">
+                Back
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* ── Reason dialog: cancelling and faking both demand one ── */}
-        {dialog && (
+        {(dialog === "fake" || dialog === "cancel") && (
           <div className={`${card} border-2 ${dialog === "fake" ? "border-red-300" : "border-rose-200"}`}>
             <p className="text-sm font-bold text-slate-900">
               {dialog === "fake" ? "Mark this order as fake" : "Cancel this order"}
@@ -519,6 +572,14 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
             <div className={card}>
               <p className={lbl}>Payment</p>
               <Row label="Method" value={order.payment_method ?? "COD"} />
+              {order.payment_mode === "partial" && (
+                <>
+                  <Row label="Advance required" value={taka(order.advance_amount)} />
+                  {order.payment_deadline && status === "awaiting_payment" && (
+                    <Row label="Pay by" value={<span className={payment === "verifying" ? "text-slate-400" : "text-amber-700"}>{dt(order.payment_deadline)}</span>} />
+                  )}
+                </>
+              )}
               <Row label="Status" value={PAYMENT_STATUS_LABEL[payment]} />
               <Row label="Collected from customer" value={taka(paid)} />
               {courierKept > 0 && (
@@ -529,6 +590,32 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
               )}
               <Row label="Outstanding" value={<span className={outstanding > 0 ? "text-amber-700" : ""}>{taka(outstanding)}</span>} />
               {order.paid_at && <Row label="Paid at" value={dt(order.paid_at)} />}
+
+              {Array.isArray(order.payments) && order.payments.length > 0 && (
+                <div className="mt-3 border-t border-slate-100 pt-3">
+                  <p className={lbl}>bKash submissions</p>
+                  <ul className="space-y-2">
+                    {order.payments.map((p: any) => (
+                      <li key={p.id} className="rounded-xl border border-slate-200 px-3 py-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-slate-900">{p.trx_id}</span>
+                          <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                            p.status === "approved" ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                              : p.status === "rejected" ? "border-rose-200 bg-rose-50 text-rose-700"
+                              : "border-sky-200 bg-sky-50 text-sky-700"}`}>{p.status}</span>
+                        </div>
+                        <p className="mt-0.5 text-slate-500">{taka(p.amount)} from {p.sender_number} · {dt(p.created_at)}</p>
+                        {p.reject_reason && <p className="text-rose-700">{p.reject_reason}</p>}
+                      </li>
+                    ))}
+                  </ul>
+                  {order.payments.some((p: any) => p.status === "verifying") && (
+                    <Link href="/payments/verification" className="mt-2 block w-full rounded-xl bg-sky-600 px-3 py-2 text-center text-sm font-semibold text-white hover:bg-sky-500">
+                      Review in Payment Verification
+                    </Link>
+                  )}
+                </div>
+              )}
 
               {outstanding > 0 && (
                 <div className="mt-3 border-t border-slate-100 pt-3">

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import type { ReactNode } from "react";
 
 export type StockVariant = {
   id: string; sku: string; variant_name: string;
@@ -28,8 +29,12 @@ export type StockDashboard = {
 };
 export const bdt = (value: number) => `৳${value.toLocaleString("en-BD", { maximumFractionDigits: 2 })}`;
 
-export default function StockTable({ products, search, lowOnly = false }: {
+export default function StockTable({ products, search, lowOnly = false, imageFor, renderGrid }: {
   products: StockProduct[]; search: string; lowOnly?: boolean;
+  /** Product photo, when the page has loaded them. */
+  imageFor?: (p: StockProduct) => string | null;
+  /** Colour × size grid shown when a product is opened. */
+  renderGrid?: (p: StockProduct) => ReactNode;
 }) {
   const query = search.trim().toLowerCase();
   const visible = products.filter((p) =>
@@ -40,7 +45,14 @@ export default function StockTable({ products, search, lowOnly = false }: {
     <div className="space-y-3">
       {visible.map((p) => (
         <details key={p.id} className="rounded-xl border border-slate-200 bg-white" open={lowOnly ? true : undefined}>
-          <summary className="cursor-pointer px-5 py-4">
+          <summary className="flex cursor-pointer items-start gap-4 px-5 py-4">
+            {imageFor && (imageFor(p) ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={imageFor(p)!} alt={p.name} className="h-14 w-14 shrink-0 rounded-lg border border-slate-200 object-cover" loading="lazy" />
+            ) : (
+              <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-lg border-2 border-dashed border-rose-300 text-center text-[9px] font-semibold text-rose-600">No photo</span>
+            ))}
+            <div className="min-w-0 flex-1">
             <span className="font-semibold text-slate-900">{p.name}</span>
             <span className="ml-3 text-xs text-slate-500">{p.variants.length} variants · {p.totalQty} physical · {p.totalReserved} reserved · {p.totalAvailable} available</span>
             <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-600">
@@ -49,9 +61,11 @@ export default function StockTable({ products, search, lowOnly = false }: {
               {p.lowStockVariants > 0 && <span className="text-amber-700">{p.lowStockVariants} low-stock variants</span>}
               {p.missingCostVariants > 0 && <span className="text-amber-700">Cost missing: {p.missingCostVariants} variants / {p.missingCostQty} units</span>}
             </div>
+            </div>
           </summary>
           <div className="border-t border-slate-200">
             <Link href={`/products/${p.id}`} className="m-4 inline-block text-xs font-semibold text-teal-700 hover:underline">Edit product / variant prices →</Link>
+            {renderGrid && p.variants.length > 0 && <div className="border-b border-slate-200">{renderGrid(p)}</div>}
             {p.variants.length === 0 ? <p className="px-5 pb-5 text-sm text-slate-500">No variants yet. Add variants to record this product&apos;s stock.</p> : (
               <div className="overflow-x-auto">
                 <table className="w-full whitespace-nowrap text-left text-sm">

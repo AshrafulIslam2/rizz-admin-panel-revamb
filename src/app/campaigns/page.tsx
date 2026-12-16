@@ -5,30 +5,40 @@ import { CLIENT_API_BASE } from "@/lib/api-base";
 
 const API = CLIENT_API_BASE;
 
-type ApiVariant = { price: number; sale_price?: number | null; production_price?: number | null; stock_qty?: number; reserved_qty?: number };
+type ApiVariant = {
+  id: string; price: number; production_price?: number | null; stock_qty?: number; reserved_qty?: number;
+  attributes?: { size?: string; color?: string } | null;
+};
 type ApiProduct = {
   id: string;
   name: string;
+  category_id?: string | null;
   status?: string;
   is_published?: boolean;
   media?: { media_url: string; is_primary?: boolean; media_type?: string }[];
   variants?: ApiVariant[];
 };
 
+type PickVariant = { id: string; label: string; price: number; production_price: number | null; stock: number };
+
 /** What the picker needs per product. */
 type Product = {
   id: string;
   name: string;
+  categoryId: string | null;
   image: string | null;
   live: boolean;
-  /** Lowest price a customer actually pays — sale price if set, else regular. */
+  /** Lowest regular price across its variants — campaigns come off the regular price. */
   sellPrice: number;
-  /** Regular price of that same cheapest variant, when it is on sale. */
-  regularPrice: number | null;
   /** Lowest production cost entered on any variant; null when none entered. */
   productionPrice: number | null;
   stock: number;
+  variants: PickVariant[];
 };
+
+type Category = { id: string; name: string; parent_id?: string | null };
+type Scope = "all" | "categories" | "products" | "variants";
+type LossRow = { variant_id: string; label: string; regular: number; campaign_price: number; production_price: number };
 
 type Campaign = {
   id: string;
@@ -51,9 +61,15 @@ type Campaign = {
   image_url: string | null;
   headline: string | null;
   body: string | null;
+  scope?: Scope | null;
+  category_ids?: string[];
+  variant_ids?: string[];
+  fixed_prices?: Record<string, number> | null;
+  channels?: string[];
+  allow_loss?: boolean;
 };
 
-type DiscountType = "NONE" | "PERCENT" | "FIXED" | "BOGO";
+type DiscountType = "NONE" | "PERCENT" | "FIXED" | "PRICE" | "BOGO";
 
 const EMPTY = {
   name: "",
@@ -67,6 +83,14 @@ const EMPTY = {
   free_gift_product_id: "",
   usage_limit: "" as number | "",
   product_ids: [] as string[],
+  scope: "all" as Scope,
+  category_ids: [] as string[],
+  variant_ids: [] as string[],
+  /** Per-variant promotional prices (only the migrated "Old sale prices" campaign has these). */
+  fixed_prices: null as Record<string, number> | null,
+  online: true,
+  shop: false,
+  allow_loss: false,
   /** datetime-local strings, in the admin's local time (Dhaka). */
   start_date: "",
   end_date: "",
@@ -81,22 +105,33 @@ type Draft = typeof EMPTY;
 
 function toProduct(p: ApiProduct): Product {
   const variants = p.variants ?? [];
-  const cheapest = variants.length
-    ? variants.reduce((min, v) => ((v.sale_price || v.price) < (min.sale_price || min.price) ? v : min))
-    : null;
-  const sellPrice = cheapest ? (cheapest.sale_price && cheapest.sale_price > 0 ? cheapest.sale_price : cheapest.price) : 0;
   const costs = variants.map((v) => v.production_price ?? 0).filter((c) => c > 0);
   const media = (p.media ?? []).filter((m) => m.media_url && (m.media_type ?? "IMAGE") !== "VIDEO");
   return {
     id: p.id,
     name: p.name,
+    categoryId: p.category_id ?? null,
     image: (media.find((m) => m.is_primary) ?? media[0])?.media_url ?? null,
     live: String(p.status ?? "").toUpperCase() === "ACTIVE" && p.is_published !== false,
-    sellPrice,
-    regularPrice: cheapest && cheapest.sale_price && cheapest.sale_price > 0 && cheapest.sale_price < cheapest.price ? cheapest.price : null,
+    sellPrice: variants.length ? Math.min(...variants.map((v) => Number(v.price) || 0)) : 0,
     productionPrice: costs.length ? Math.min(...costs) : null,
     stock: variants.reduce((s, v) => s + Math.max(0, (v.stock_qty ?? 0) - (v.reserved_qty ?? 0)), 0),
+    variants: variants.map((v) => ({
+      id: v.id,
+      label: [v.attributes?.color, v.attributes?.size].filter(Boolean).join(" / ") || "Variant",
+      price: Number(v.price) || 0,
+      production_price: v.production_price ?? null,
+      stock: Math.max(0, (v.stock_qty ?? 0) - (v.reserved_qty ?? 0)),
+    })),
   };
+}
+
+/** Same coverage rule as the backend (src/pricing/pricing.ts). */
+function coversVariant(d: Pick<Draft, "scope" | "category_ids" | "product_ids" | "variant_ids">, p: Product, v: PickVariant): boolean {
+  if (d.scope === "all") return true;
+  if (d.scope === "categories") return !!p.categoryId && d.category_ids.includes(p.categoryId);
+  if (d.scope === "variants") return d.variant_ids.includes(v.id);
+  return d.product_ids.length === 0 || d.product_ids.includes(p.id);
 }
 
 const taka = (n: number) => `৳${Math.round(n).toLocaleString()}`;
@@ -105,9 +140,17 @@ const taka = (n: number) => `৳${Math.round(n).toLocaleString()}`;
  * What the customer pays per pair once the campaign applies.
  * Mirrors the backend: discounts come off the selling price of each pair in the cart.
  */
-function pricePerPairAfter(sell: number, d: Pick<Draft, "discount_type" | "discount_value" | "buy_qty" | "get_qty">): number {
+function pricePerPairAfter(
+  sell: number,
+  d: Pick<Draft, "discount_type" | "discount_value" | "buy_qty" | "get_qty"> & { fixed_prices?: Record<string, number> | null },
+  variantId?: string,
+): number {
   if (d.discount_type === "PERCENT") return Math.max(0, sell * (1 - Math.min(100, Number(d.discount_value) || 0) / 100));
   if (d.discount_type === "FIXED") return Math.max(0, sell - (Number(d.discount_value) || 0));
+  if (d.discount_type === "PRICE") {
+    const own = variantId && d.fixed_prices ? d.fixed_prices[variantId] : undefined;
+    return Math.min(sell, Math.max(0, own ?? (Number(d.discount_value) || 0)));
+  }
   if (d.discount_type === "BOGO") {
     const buy = Math.max(1, Number(d.buy_qty) || 1);
     const get = Math.max(1, Number(d.get_qty) || 1);
@@ -166,6 +209,7 @@ function mechanicLabel(c: Pick<Campaign, "discount_type" | "discount_value" | "b
   const parts: string[] = [];
   if (c.discount_type === "PERCENT") parts.push(`${c.discount_value}% off`);
   if (c.discount_type === "FIXED") parts.push(`৳${c.discount_value} off each pair`);
+  if (c.discount_type === "PRICE") parts.push(c.discount_value ? `Promo price ৳${c.discount_value}` : "Promo price per variant");
   if (c.discount_type === "BOGO") parts.push(`Buy ${c.buy_qty} Get ${c.get_qty} Free`);
   if (c.free_shipping) parts.push("Free Delivery");
   if (c.free_gift_product_id) parts.push("Free Gift");
@@ -244,6 +288,8 @@ export default function CampaignsPage() {
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [productSearch, setProductSearch] = useState("");
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [serverLosses, setServerLosses] = useState<{ rows: LossRow[]; count: number } | null>(null);
 
   useEffect(() => {
     fetch(`${API}/campaigns`, { cache: "no-store" })
@@ -255,6 +301,10 @@ export default function CampaignsPage() {
       .then((r) => r.json())
       .then((data) => setProducts(Array.isArray(data) ? data.map(toProduct) : []))
       .catch(() => setProducts([]));
+    fetch(`${API}/categories`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((data) => setCategories(Array.isArray(data) ? data : []))
+      .catch(() => setCategories([]));
   }, []);
 
   const productById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
@@ -275,8 +325,13 @@ export default function CampaignsPage() {
     }));
   }
 
+  function toggleIn(key: "category_ids" | "variant_ids", id: string) {
+    setDraft((d) => ({ ...d, [key]: d[key].includes(id) ? d[key].filter((x) => x !== id) : [...d[key], id] }));
+  }
+
   function openNew() {
     setEditingId(null);
+    setServerLosses(null);
     setDraft({ ...EMPTY, start_date: nowLocalInput() });
     setShowForm(true);
   }
@@ -287,7 +342,7 @@ export default function CampaignsPage() {
       name: c.name,
       code: c.code ?? "",
       requires_code: c.requires_code,
-      discount_type: (["PERCENT", "FIXED", "BOGO"].includes(c.discount_type ?? "") ? c.discount_type : "NONE") as DiscountType,
+      discount_type: (["PERCENT", "FIXED", "PRICE", "BOGO"].includes(c.discount_type ?? "") ? c.discount_type : "NONE") as DiscountType,
       discount_value: c.discount_value ?? 0,
       buy_qty: c.buy_qty ?? 1,
       get_qty: c.get_qty ?? 1,
@@ -295,6 +350,14 @@ export default function CampaignsPage() {
       free_gift_product_id: c.free_gift_product_id ?? "",
       usage_limit: c.usage_limit ?? "",
       product_ids: c.product_ids ?? [],
+      // Older campaigns: an empty product list meant every product.
+      scope: (c.scope && c.scope !== "products" ? c.scope : (c.product_ids ?? []).length ? "products" : "all") as Scope,
+      category_ids: c.category_ids ?? [],
+      variant_ids: c.variant_ids ?? [],
+      fixed_prices: c.fixed_prices ?? null,
+      online: (c.channels ?? ["online"]).includes("online"),
+      shop: (c.channels ?? []).includes("shop"),
+      allow_loss: !!c.allow_loss,
       start_date: isoToLocalInput(c.start_date),
       end_date: isoToLocalInput(c.end_date),
       is_active: c.is_active,
@@ -302,6 +365,7 @@ export default function CampaignsPage() {
       headline: c.headline ?? "",
       body: c.body ?? "",
     });
+    setServerLosses(null);
     setShowForm(true);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -339,13 +403,26 @@ export default function CampaignsPage() {
     if ((draft.discount_type === "PERCENT" || draft.discount_type === "FIXED") && !(Number(draft.discount_value) > 0)) {
       return flash("Enter the discount amount.", false);
     }
+    if (draft.discount_type === "PRICE" && !draft.fixed_prices && !(Number(draft.discount_value) > 0)) {
+      return flash("Enter the promotional price.", false);
+    }
+    if (!draft.requires_code && !draft.online && !draft.shop) return flash("Choose where it applies: Website, Shop, or both.", false);
+    if (draft.scope === "products" && draft.product_ids.length === 0) return flash("Pick at least one product, or choose All products.", false);
+    if (draft.scope === "categories" && draft.category_ids.length === 0) return flash("Pick at least one category.", false);
+    if (draft.scope === "variants" && draft.variant_ids.length === 0) return flash("Pick at least one variant.", false);
+    setServerLosses(null);
 
     setSaving(true);
     try {
       const payload: Record<string, unknown> = {
         name: draft.name.trim(),
         is_active: draft.is_active,
-        product_ids: draft.product_ids,
+        scope: draft.scope,
+        product_ids: draft.scope === "products" ? draft.product_ids : [],
+        category_ids: draft.scope === "categories" ? draft.category_ids : [],
+        variant_ids: draft.scope === "variants" ? draft.variant_ids : [],
+        channels: draft.requires_code ? ["online"] : [draft.online && "online", draft.shop && "shop"].filter(Boolean),
+        allow_loss: draft.allow_loss,
         free_shipping: draft.free_shipping,
         // On edit, an emptied box must clear the stored value, so send null / "".
         image_url: draft.image_url || (editingId ? null : undefined),
@@ -367,7 +444,7 @@ export default function CampaignsPage() {
         if (start) payload.start_date = start;
         if (end) payload.end_date = end;
       }
-      if (draft.discount_type === "PERCENT" || draft.discount_type === "FIXED") {
+      if (draft.discount_type === "PERCENT" || draft.discount_type === "FIXED" || (draft.discount_type === "PRICE" && !draft.fixed_prices)) {
         payload.discount_value = Number(draft.discount_value);
       } else if (draft.discount_type === "BOGO") {
         payload.buy_qty = Number(draft.buy_qty);
@@ -379,7 +456,11 @@ export default function CampaignsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (!r.ok) throw new Error(await errorText(r));
+      if (!r.ok) {
+        const j = await r.clone().json().catch(() => null);
+        if (Array.isArray(j?.losses)) setServerLosses({ rows: j.losses, count: Number(j.loss_count) || j.losses.length });
+        throw new Error(await errorText(r));
+      }
       const savedCampaign: Campaign = await r.json();
       setCampaigns((cs) => (editingId ? cs.map((c) => (c.id === editingId ? savedCampaign : c)) : [savedCampaign, ...cs]));
       const st = campaignStatus(savedCampaign);
@@ -426,10 +507,16 @@ export default function CampaignsPage() {
   }, [products, productSearch]);
 
   const hasPriceEffect = draft.discount_type !== "NONE";
-  const lossCount = draft.product_ids.filter((id) => {
-    const p = productById.get(id);
-    return p && p.productionPrice !== null && pricePerPairAfter(p.sellPrice, draft) < p.productionPrice;
-  }).length;
+  const setsPrice = ["PERCENT", "FIXED", "PRICE"].includes(draft.discount_type);
+  // Every variant this campaign reaches, and which of them it would sell at a loss.
+  const covered = useMemo(
+    () => products.flatMap((p) => p.variants.filter((v) => coversVariant(draft, p, v)).map((v) => ({ p, v }))),
+    [products, draft],
+  );
+  const losses = setsPrice
+    ? covered.filter(({ v }) => v.production_price !== null && pricePerPairAfter(v.price, draft, v.id) < v.production_price)
+    : [];
+  const lossCount = losses.length;
 
   return (
     <div className="min-h-screen bg-slate-50 px-4 py-6 sm:px-6 lg:px-8">
@@ -438,7 +525,7 @@ export default function CampaignsPage() {
           <div>
             <p className="text-[10px] font-semibold uppercase tracking-[0.35em] text-teal-400">Commerce</p>
             <h1 className="mt-1 text-2xl font-semibold">Campaigns</h1>
-            <p className="mt-1 text-sm text-slate-400">Discounts, BOGO deals, free delivery, free gifts, and promo codes.</p>
+            <p className="mt-1 text-sm text-slate-400">Every discount and offer price lives here — for the website, the shop (POS), or both.</p>
           </div>
           <button onClick={() => (showForm ? closeForm() : openNew())}
             className="shrink-0 rounded-xl bg-teal-500 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-600">
@@ -486,6 +573,7 @@ export default function CampaignsPage() {
                 <option value="NONE">None (free delivery / gift only)</option>
                 <option value="PERCENT">Percentage Off</option>
                 <option value="FIXED">Fixed Cash Amount Off (per pair)</option>
+                <option value="PRICE">Fixed Promotional Price (per pair)</option>
                 <option value="BOGO">Buy X Get Y Free</option>
               </select>
 
@@ -499,6 +587,21 @@ export default function CampaignsPage() {
                 <div className="mt-3">
                   <p className={label}>Amount Off Per Pair (৳)</p>
                   <input type="number" min={1} value={draft.discount_value} onChange={(e) => u("discount_value", Number(e.target.value))} placeholder="200" className={field} />
+                </div>
+              )}
+              {draft.discount_type === "PRICE" && (
+                <div className="mt-3">
+                  {draft.fixed_prices ? (
+                    <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      Each variant has its own promotional price here ({Object.keys(draft.fixed_prices).length} variants — the old sale prices). They are kept as they are.
+                    </p>
+                  ) : (
+                    <>
+                      <p className={label}>Promotional Price Per Pair (৳)</p>
+                      <input type="number" min={1} value={draft.discount_value} onChange={(e) => u("discount_value", Number(e.target.value))} placeholder="1499" className={field} />
+                      <p className="mt-1 text-[11px] text-slate-400">Every covered variant sells at this price — never above its regular price.</p>
+                    </>
+                  )}
                 </div>
               )}
               {draft.discount_type === "BOGO" && (
@@ -516,81 +619,179 @@ export default function CampaignsPage() {
 
               {/* Which price the discount comes off */}
               <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2.5 text-xs leading-relaxed text-slate-600">
-                <span className="font-semibold text-slate-800">Taken off the selling price</span> — the sale price if the
-                variant has one, otherwise the regular price — for each pair in the cart. It never touches the
-                production cost.
-                {draft.discount_type === "PERCENT" && <> Example: ৳1,400 selling price, {Number(draft.discount_value) || 0}% off → customer pays {taka(pricePerPairAfter(1400, draft))}.</>}
-                {draft.discount_type === "FIXED" && <> Example: ৳1,400 selling price, ৳{Number(draft.discount_value) || 0} off → customer pays {taka(pricePerPairAfter(1400, draft))} per pair.</>}
+                <span className="font-semibold text-slate-800">Worked out from each variant&apos;s regular price.</span> It
+                never changes the regular or production price — when the campaign ends, prices go back to regular. If two
+                campaigns cover the same pair, the customer gets the lower price; they never add up.
+                {draft.discount_type === "PERCENT" && <> Example: ৳1,850 regular, {Number(draft.discount_value) || 0}% off → customer pays ৳{(Math.round(pricePerPairAfter(1850, draft) * 100) / 100).toLocaleString()}.</>}
+                {draft.discount_type === "FIXED" && <> Example: ৳1,850 regular, ৳{Number(draft.discount_value) || 0} off → customer pays {taka(pricePerPairAfter(1850, draft))} per pair.</>}
+                {draft.discount_type === "PRICE" && !draft.fixed_prices && <> Example: ৳1,850 regular → customer pays {taka(pricePerPairAfter(1850, draft))}.</>}
                 {draft.discount_type === "BOGO" && <> Counted per product: for every {draft.buy_qty} bought, {draft.get_qty} more of the same product is free. Example: ৳1,400 each, {Number(draft.buy_qty) + Number(draft.get_qty)} pairs in the cart → customer pays {taka(1400 * Number(draft.buy_qty))}, about {taka(pricePerPairAfter(1400, draft))} a pair.</>}
               </div>
             </div>
 
-            {/* ── Product selector ── */}
-            <div>
-              <div className="mb-1.5 flex flex-wrap items-end justify-between gap-2">
-                <p className={label + " mb-0"}>
-                  Apply to Products ({draft.product_ids.length} selected — leave empty for all products)
-                </p>
-                <div className="flex gap-3 text-xs">
-                  <button type="button" onClick={() => u("product_ids", Array.from(new Set([...draft.product_ids, ...visibleProducts.map((p) => p.id)])))}
-                    className="font-semibold text-teal-700 hover:underline">Select shown</button>
-                  <button type="button" onClick={() => u("product_ids", [])} className="font-semibold text-slate-500 hover:underline">Clear</button>
-                </div>
+            {/* ── Who it covers ── */}
+            <div className="space-y-3">
+              <p className={label + " mb-0"}>Applies to</p>
+              <div className="grid gap-2 sm:grid-cols-4">
+                {([
+                  ["all", "All products"],
+                  ["categories", "Categories"],
+                  ["products", "Selected products"],
+                  ["variants", "Selected variants"],
+                ] as [Scope, string][]).map(([value, text]) => (
+                  <button key={value} type="button" onClick={() => u("scope", value)}
+                    className={`rounded-xl border-2 px-3 py-2 text-sm font-semibold transition ${draft.scope === value ? "border-teal-500 bg-teal-50 text-teal-900" : "border-slate-200 text-slate-600 hover:border-slate-300"}`}>
+                    {text}
+                  </button>
+                ))}
               </div>
-              <input value={productSearch} onChange={(e) => setProductSearch(e.target.value)} placeholder="Search products…" className={field + " mb-2"} />
+              <p className="text-xs text-slate-500">
+                Covers <b>{covered.length}</b> variant{covered.length === 1 ? "" : "s"} in{" "}
+                <b>{new Set(covered.map((c) => c.p.id)).size}</b> product{new Set(covered.map((c) => c.p.id)).size === 1 ? "" : "s"}.
+              </p>
 
-              {hasPriceEffect && lossCount > 0 && (
-                <p className="mb-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-                  {lossCount} selected product{lossCount === 1 ? "" : "s"} would sell below production cost with this discount.
-                </p>
+              {draft.scope === "categories" && (
+                <div className="flex flex-wrap gap-2 rounded-xl border border-slate-200 p-3">
+                  {categories.length === 0 && <p className="text-sm text-slate-400">Loading categories…</p>}
+                  {categories.map((c) => (
+                    <label key={c.id} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-sm ${draft.category_ids.includes(c.id) ? "border-teal-400 bg-teal-50" : "border-slate-200"}`}>
+                      <input type="checkbox" checked={draft.category_ids.includes(c.id)} onChange={() => toggleIn("category_ids", c.id)} className="h-4 w-4" />
+                      {c.name}
+                    </label>
+                  ))}
+                </div>
               )}
 
-              <div className="max-h-[420px] divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
-                {visibleProducts.length === 0 ? (
-                  <p className="px-4 py-3 text-sm text-slate-400">{products.length === 0 ? "Loading products…" : "No product matches."}</p>
-                ) : (
-                  visibleProducts.map((p) => {
-                    const checked = draft.product_ids.includes(p.id);
-                    const after = pricePerPairAfter(p.sellPrice, draft);
-                    const margin = p.productionPrice !== null ? after - p.productionPrice : null;
-                    return (
-                      <label key={p.id} className={`flex cursor-pointer items-center gap-3 px-3 py-2.5 transition ${checked ? "bg-teal-50/60" : "hover:bg-slate-50"}`}>
-                        <input type="checkbox" checked={checked} onChange={() => toggleProduct(p.id)} className="h-4 w-4 shrink-0" />
-                        {p.image ? (
-                          <img src={p.image} alt="" loading="lazy" className="h-12 w-12 shrink-0 rounded-lg bg-slate-100 object-cover" />
-                        ) : (
-                          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-[9px] text-slate-400">No image</div>
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm text-slate-800">
-                            {p.name}
-                            {!p.live && <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-500">Draft</span>}
-                          </p>
-                          <p className="mt-0.5 text-xs text-slate-500">
-                            Production {p.productionPrice !== null ? taka(p.productionPrice) : "not set"} · {p.stock} in stock
-                          </p>
-                        </div>
-                        <div className="shrink-0 text-right">
-                          <p className="text-sm font-semibold text-slate-900">
-                            {p.regularPrice && <span className="mr-1 text-xs font-normal text-slate-400 line-through">{taka(p.regularPrice)}</span>}
-                            {p.sellPrice > 0 ? taka(p.sellPrice) : "—"}
-                          </p>
-                          {hasPriceEffect && p.sellPrice > 0 && (
-                            <p className={`text-xs ${margin !== null && margin < 0 ? "font-semibold text-rose-600" : "text-teal-700"}`}>
-                              → {taka(after)}
-                              {margin !== null && <> · {margin < 0 ? "loss" : "profit"} {taka(Math.abs(margin))}</>}
-                            </p>
-                          )}
-                        </div>
-                      </label>
-                    );
-                  })
-                )}
-              </div>
-              <p className="mt-1 text-[11px] text-slate-400">
-                Prices shown are for the cheapest variant. Production cost comes from each variant&apos;s production price.
-              </p>
+              {(draft.scope === "products" || draft.scope === "variants") && (
+                <div>
+                  <div className="mb-1.5 flex flex-wrap items-end justify-between gap-2">
+                    <p className="text-xs text-slate-500">
+                      {draft.scope === "products" ? `${draft.product_ids.length} product(s) selected` : `${draft.variant_ids.length} variant(s) selected`}
+                    </p>
+                    <div className="flex gap-3 text-xs">
+                      <button type="button"
+                        onClick={() => draft.scope === "products"
+                          ? u("product_ids", Array.from(new Set([...draft.product_ids, ...visibleProducts.map((p) => p.id)])))
+                          : u("variant_ids", Array.from(new Set([...draft.variant_ids, ...visibleProducts.flatMap((p) => p.variants.map((v) => v.id))])))}
+                        className="font-semibold text-teal-700 hover:underline">Select shown</button>
+                      <button type="button" onClick={() => (draft.scope === "products" ? u("product_ids", []) : u("variant_ids", []))} className="font-semibold text-slate-500 hover:underline">Clear</button>
+                    </div>
+                  </div>
+                  <input value={productSearch} onChange={(e) => setProductSearch(e.target.value)} placeholder="Search products…" className={field + " mb-2"} />
+
+                  <div className="max-h-[460px] divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
+                    {visibleProducts.length === 0 ? (
+                      <p className="px-4 py-3 text-sm text-slate-400">{products.length === 0 ? "Loading products…" : "No product matches."}</p>
+                    ) : (
+                      visibleProducts.map((p) => {
+                        const checked = draft.product_ids.includes(p.id);
+                        const picked = p.variants.filter((v) => draft.variant_ids.includes(v.id)).length;
+                        const after = pricePerPairAfter(p.sellPrice, draft);
+                        const margin = p.productionPrice !== null ? after - p.productionPrice : null;
+                        const head = (
+                          <>
+                            {p.image ? (
+                              <img src={p.image} alt="" loading="lazy" className="h-12 w-12 shrink-0 rounded-lg bg-slate-100 object-cover" />
+                            ) : (
+                              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-[9px] text-slate-400">No image</div>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-sm text-slate-800">
+                                {p.name}
+                                {!p.live && <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-500">Draft</span>}
+                              </p>
+                              <p className="mt-0.5 text-xs text-slate-500">
+                                Production {p.productionPrice !== null ? taka(p.productionPrice) : "not set"} · {p.stock} in stock
+                                {draft.scope === "variants" && <> · {picked}/{p.variants.length} variants picked</>}
+                              </p>
+                            </div>
+                            <div className="shrink-0 text-right">
+                              <p className="text-sm font-semibold text-slate-900">{p.sellPrice > 0 ? taka(p.sellPrice) : "—"}</p>
+                              {setsPrice && p.sellPrice > 0 && (
+                                <p className={`text-xs ${margin !== null && margin < 0 ? "font-semibold text-rose-600" : "text-teal-700"}`}>
+                                  → {taka(after)}
+                                  {margin !== null && <> · {margin < 0 ? "loss" : "profit"} {taka(Math.abs(margin))}</>}
+                                </p>
+                              )}
+                            </div>
+                          </>
+                        );
+                        if (draft.scope === "products") {
+                          return (
+                            <label key={p.id} className={`flex cursor-pointer items-center gap-3 px-3 py-2.5 transition ${checked ? "bg-teal-50/60" : "hover:bg-slate-50"}`}>
+                              <input type="checkbox" checked={checked} onChange={() => toggleProduct(p.id)} className="h-4 w-4 shrink-0" />
+                              {head}
+                            </label>
+                          );
+                        }
+                        return (
+                          <details key={p.id} open={picked > 0} className={picked > 0 ? "bg-teal-50/40" : ""}>
+                            <summary className="flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-slate-50">{head}</summary>
+                            <div className="grid gap-1 px-3 pb-3 sm:grid-cols-2">
+                              {p.variants.map((v) => {
+                                const vAfter = pricePerPairAfter(v.price, draft, v.id);
+                                const loss = setsPrice && v.production_price !== null && vAfter < v.production_price;
+                                return (
+                                  <label key={v.id} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${draft.variant_ids.includes(v.id) ? "border-teal-400 bg-white" : "border-slate-200 bg-white"}`}>
+                                    <input type="checkbox" checked={draft.variant_ids.includes(v.id)} onChange={() => toggleIn("variant_ids", v.id)} className="h-3.5 w-3.5" />
+                                    <span className="flex-1 text-slate-800">{v.label}</span>
+                                    <span className="tabular-nums text-slate-500">{taka(v.price)}</span>
+                                    {setsPrice && <span className={`tabular-nums font-semibold ${loss ? "text-rose-600" : "text-teal-700"}`}>→ {taka(vAfter)}</span>}
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </details>
+                        );
+                      })
+                    )}
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-400">Product prices shown are the lowest regular price of its variants.</p>
+                </div>
+              )}
             </div>
+
+            {/* ── Where it applies ── */}
+            <div className="rounded-xl border border-slate-200 p-4">
+              <p className={label}>Where it applies</p>
+              {draft.requires_code ? (
+                <p className="text-sm text-slate-600">Website only — promo codes are typed at the website checkout.</p>
+              ) : (
+                <div className="flex flex-wrap gap-4 text-sm text-slate-800">
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" checked={draft.online} onChange={(e) => u("online", e.target.checked)} className="h-4 w-4" />
+                    Website (online orders)
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" checked={draft.shop} onChange={(e) => u("shop", e.target.checked)} className="h-4 w-4" />
+                    Shop (POS)
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {/* ── Loss guard ── */}
+            {setsPrice && (lossCount > 0 || serverLosses) && (
+              <div className="rounded-xl border-2 border-rose-300 bg-rose-50 p-4">
+                <p className="text-sm font-bold text-rose-800">
+                  {serverLosses?.count ?? lossCount} variant{(serverLosses?.count ?? lossCount) === 1 ? "" : "s"} would sell below production cost
+                </p>
+                <ul className="mt-2 max-h-40 space-y-0.5 overflow-y-auto text-xs text-rose-800">
+                  {(serverLosses?.rows ?? losses.slice(0, 30).map(({ p, v }) => ({
+                    variant_id: v.id, label: `${p.name} / ${v.label}`, regular: v.price,
+                    campaign_price: pricePerPairAfter(v.price, draft, v.id), production_price: v.production_price as number,
+                  }))).map((l) => (
+                    <li key={l.variant_id}>
+                      {l.label}: {taka(l.campaign_price)} vs cost {taka(l.production_price)} (loss {taka(l.production_price - l.campaign_price)})
+                    </li>
+                  ))}
+                </ul>
+                <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm font-semibold text-rose-900">
+                  <input type="checkbox" checked={draft.allow_loss} onChange={(e) => u("allow_loss", e.target.checked)} className="h-4 w-4" />
+                  Allow selling at a loss (recorded in campaign history)
+                </label>
+              </div>
+            )}
 
             {/* ── Free delivery & gift ── */}
             <div className="grid gap-4 sm:grid-cols-2">
@@ -708,7 +909,14 @@ export default function CampaignsPage() {
                             : <div key={p.id} title={p.name} className="h-7 w-7 rounded-full border-2 border-white bg-slate-200" />)}
                         </div>
                       )}
-                      <span>{c.product_ids.length === 0 ? "Applies to all products" : `${c.product_ids.length} product(s)`}</span>
+                      <span>
+                        {c.scope === "categories" ? `${(c.category_ids ?? []).length} categor${(c.category_ids ?? []).length === 1 ? "y" : "ies"}`
+                          : c.scope === "variants" ? `${(c.variant_ids ?? []).length} variant(s)`
+                          : c.scope === "all" || c.product_ids.length === 0 ? "All products"
+                          : `${c.product_ids.length} product(s)`}
+                        {" · "}{(c.channels ?? ["online"]).map((ch) => (ch === "shop" ? "Shop" : "Website")).join(" + ")}
+                        {c.allow_loss && <span className="text-rose-600"> · loss allowed</span>}
+                      </span>
                       {c.requires_code && c.code && (
                         <span>· Code <span className="font-mono font-semibold">{c.code}</span> ({c.used_count}{c.usage_limit ? `/${c.usage_limit}` : ""} used)</span>
                       )}

@@ -2,8 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import StockTable, { bdt, type StockDashboard } from "./stock-table";
+import StockTable, { bdt, type StockDashboard, type StockProduct } from "./stock-table";
+import StockDrilldown, { METRICS, SizeColorGrid, type StockMetric } from "./stock-drilldown";
 import { CLIENT_API_BASE } from "@/lib/api-base";
+import { variantImage, type ProductMediaLike } from "@/lib/product-image";
 
 const API = CLIENT_API_BASE;
 
@@ -45,6 +47,26 @@ export default function InventoryPage() {
   const selectedVariant = selectedProduct?.variants.find((variant) => variant.id === form.variant_id);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState("");
+  // Which summary card is open, and the product photos (loaded once — they
+  // don't change every 15 seconds like the stock numbers do).
+  const [metric, setMetric] = useState<StockMetric | null>(null);
+  const [mediaById, setMediaById] = useState<Record<string, ProductMediaLike[]>>({});
+
+  useEffect(() => {
+    fetch(`${API}/products`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : []))
+      .then((list) => {
+        const map: Record<string, ProductMediaLike[]> = {};
+        for (const p of Array.isArray(list) ? list : []) {
+          map[p.id] = [...(p.media ?? []), ...(p.images ?? []).map((i: any) => ({ media_url: i.image_url ?? i.url, is_primary: i.is_primary }))]
+            .filter((m: any) => m?.media_url);
+        }
+        setMediaById(map);
+      })
+      .catch(() => {});
+  }, []);
+  const imageFor = (p: StockProduct) => variantImage(mediaById[p.id] ?? [], null);
+  const physicalGrid = (p: StockProduct) => <SizeColorGrid product={p} media={mediaById[p.id] ?? []} qty={(v) => v.stock_qty} />;
 
   const load = useCallback(async () => {
     const id = ++requestId.current;
@@ -137,17 +159,28 @@ export default function InventoryPage() {
       {summary && (
         <>
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {[
-              { label: "Physical stock", value: summary.totalQty.toLocaleString(), sub: summary.totalProducts + " products · " + summary.totalVariants + " variants" },
-              { label: "Reserved stock", value: summary.totalReserved.toLocaleString(), sub: "Held for online orders" },
-              { label: "Available stock", value: summary.totalAvailable.toLocaleString(), sub: "Physical minus reserved, per variant" },
-              { label: "Selling value", value: bdt(summary.totalValue), sub: "Physical quantity × current variant price" },
-              { label: "Production value", value: bdt(summary.totalCost), sub: summary.missingCostQty > 0 ? "Incomplete: some stocked units have no cost" : "Physical quantity × production cost" },
-              { label: "Low-stock products", value: summary.lowStockProducts.toLocaleString(), sub: "At least one variant below threshold" },
-              { label: "Low-stock variants", value: summary.lowStockVariants.toLocaleString(), sub: "Available quantity below " + dashboard?.threshold },
-              { label: "Out-of-stock variants", value: summary.outOfStock.toLocaleString(), sub: "No available units" },
-            ].map((c) => <div key={c.label} className="rounded-xl border border-slate-200 bg-white p-4"><p className="text-xs text-slate-500">{c.label}</p><p className="mt-1 text-2xl font-bold text-slate-900">{c.value}</p><p className="mt-2 text-xs text-slate-500">{c.sub}</p></div>)}
+            {([
+              { key: "physical", value: summary.totalQty.toLocaleString(), sub: summary.totalProducts + " products · " + summary.totalVariants + " variants" },
+              { key: "reserved", value: summary.totalReserved.toLocaleString(), sub: "Held for online orders" },
+              { key: "available", value: summary.totalAvailable.toLocaleString(), sub: "Physical minus reserved, per variant" },
+              { key: "selling", value: bdt(summary.totalValue), sub: "Physical quantity × current variant price" },
+              { key: "production", value: bdt(summary.totalCost), sub: summary.missingCostQty > 0 ? "Incomplete: some stocked units have no cost" : "Physical quantity × production cost" },
+              { key: "lowProducts", value: summary.lowStockProducts.toLocaleString(), sub: "At least one variant below threshold" },
+              { key: "lowVariants", value: summary.lowStockVariants.toLocaleString(), sub: "Available quantity below " + dashboard?.threshold },
+              { key: "outOfStock", value: summary.outOfStock.toLocaleString(), sub: "No available units" },
+            ] as { key: StockMetric; value: string; sub: string }[]).map((c) => (
+              <button key={c.key} type="button" onClick={() => setMetric(metric === c.key ? null : c.key)}
+                className={`rounded-xl border bg-white p-4 text-left transition hover:shadow-md ${metric === c.key ? "border-teal-500 ring-2 ring-teal-500" : "border-slate-200"}`}>
+                <p className="text-xs text-slate-500">{METRICS[c.key].title}</p>
+                <p className="mt-1 text-2xl font-bold text-slate-900">{c.value}</p>
+                <p className="mt-2 text-xs text-slate-500">{c.sub}</p>
+                <p className="mt-2 text-[10px] font-semibold uppercase tracking-wide text-teal-600">{metric === c.key ? "Hide products ▲" : "Show products ▼"}</p>
+              </button>
+            ))}
           </div>
+          {metric && dashboard && (
+            <StockDrilldown metric={metric} products={dashboard.products} mediaById={mediaById} onClose={() => setMetric(null)} />
+          )}
           {summary.missingCostVariants > 0 && <p className="rounded-xl border border-amber-800 bg-amber-950/40 p-4 text-sm text-amber-200">Production cost is missing for {summary.missingCostVariants} variants ({summary.missingCostQty} physical units). Production value includes only units with a recorded cost. Set costs in each product&apos;s Variants tab.</p>}
           {summary.productsWithoutVariants > 0 && <p className="text-xs text-slate-400">{summary.productsWithoutVariants} products have no variants and contribute no quantity or value.</p>}
           <p className="text-xs text-slate-400">Values are in BDT using variant sale price when set, otherwise regular price. Campaign discounts are excluded. Snapshot: {new Date(dashboard!.generatedAt).toLocaleString("en-BD", { timeZone: "Asia/Dhaka" })}</p>
@@ -167,7 +200,7 @@ export default function InventoryPage() {
         ))}
       </div>
 
-      {tab === "stock" && dashboard && <StockTable products={dashboard.products} search={search} />}
+      {tab === "stock" && dashboard && <StockTable products={dashboard.products} search={search} imageFor={imageFor} renderGrid={physicalGrid} />}
       {!dashboard && loading && <p className="text-sm text-slate-400">Loading stock…</p>}
 
       {tab === "move" && (
@@ -247,7 +280,7 @@ export default function InventoryPage() {
         </div>
       )}
 
-      {tab === "low" && dashboard && <StockTable products={dashboard.products} search={search} lowOnly />}
+      {tab === "low" && dashboard && <StockTable products={dashboard.products} search={search} lowOnly imageFor={imageFor} />}
 
     </div>
   );

@@ -19,6 +19,7 @@ const STATUSES = ["all", ...ORDER_STATUSES];
 const STATUS_COLORS: Record<string, string> = {
   pending: "bg-amber-50 text-amber-700 border-amber-200",
   verification_required: "bg-orange-50 text-orange-700 border-orange-200",
+  awaiting_payment: "bg-amber-100 text-amber-800 border-amber-300",
   confirmed: "bg-blue-50 text-blue-700 border-blue-200",
   processing: "bg-indigo-50 text-indigo-700 border-indigo-200",
   shipped: "bg-purple-50 text-purple-700 border-purple-200",
@@ -42,6 +43,8 @@ const PAYMENT_COLORS: Record<string, string> = {
   refunded: "bg-pink-50 text-pink-700 border-pink-200",
   partially_refunded: "bg-pink-50 text-pink-700 border-pink-200",
   failed: "bg-rose-50 text-rose-700 border-rose-200",
+  verifying: "bg-sky-50 text-sky-700 border-sky-200",
+  rejected: "bg-rose-50 text-rose-700 border-rose-200",
 };
 
 /** Void statuses are dimmed so the eye skips them when scanning for real work. */
@@ -81,6 +84,7 @@ export default function OrdersPage() {
           (o.customer_name ?? "").toLowerCase().includes(q) ||
           (o.customer_phone ?? "").includes(q) ||
           (o.tracking_id ?? "").toLowerCase().includes(q) ||
+          (o.tracking_code ?? "").toLowerCase().includes(q) ||
           (Array.isArray(o.items) ? o.items : []).some((it: any) =>
             String(it?.name ?? it?.slug ?? "").toLowerCase().includes(q),
           ),
@@ -101,7 +105,7 @@ export default function OrdersPage() {
           <div>
             <p className="text-[10px] font-semibold uppercase tracking-[0.35em] text-teal-400">Commerce</p>
             <h1 className="mt-1 text-2xl font-semibold">Orders</h1>
-            <p className="mt-1 text-sm text-slate-400">All Cash on Delivery orders — confirm, dispatch, and track.</p>
+            <p className="mt-1 text-sm text-slate-400">All website orders (Cash on Delivery and bKash advance) — confirm, dispatch, and track.</p>
           </div>
           <div className="rounded-xl bg-white/10 px-4 py-2 text-center">
             <p className="text-2xl font-semibold">{orders.length}</p>
@@ -166,7 +170,12 @@ export default function OrdersPage() {
               <tbody className="divide-y divide-slate-100">
                 {filtered.map((order: any) => (
                   <tr key={order.id} className={`transition hover:bg-slate-50 ${VOID.includes(statusOf(order.status)) ? "opacity-55" : ""}`}>
-                    <td className="px-4 py-3 font-medium text-slate-900">#{order.order_number ?? order.id}</td>
+                    <td className="px-4 py-3 font-medium text-slate-900">
+                      #{order.order_number ?? order.id}
+                      {order.payment_mode === "partial" && (
+                        <span className="ml-1.5 rounded bg-violet-50 px-1.5 py-0.5 text-[9px] font-bold uppercase text-violet-700">Advance</span>
+                      )}
+                    </td>
                     <td className="px-4 py-3">
                       <p className="font-medium text-slate-900">{order.customer_name ?? "—"}</p>
                       <p className="text-xs text-slate-500">{order.customer_phone ?? ""}</p>

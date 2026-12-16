@@ -3,6 +3,8 @@ export type ProductMediaLike = {
   media_type?: string | null;
   is_primary?: boolean | null;
   alt_text?: string | null;
+  /** Colour the photo is tagged with in the Images tab, if any. */
+  color?: string | null;
 };
 
 /**
@@ -22,6 +24,9 @@ export function variantImage(
   if (photos.length === 0) return null;
   const c = String(color ?? "").trim().toLowerCase();
   if (c) {
+    // A photo tagged with this colour in the Images tab is the surest match.
+    const tagged = photos.find((m) => String(m.color ?? "").trim().toLowerCase() === c);
+    if (tagged) return tagged.media_url;
     const word = new RegExp(`(^|[^a-z])${c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z]|$)`);
     const byColor = photos.find((m) => word.test(`${m.media_url} ${m.alt_text ?? ""}`.toLowerCase()));
     if (byColor) return byColor.media_url;

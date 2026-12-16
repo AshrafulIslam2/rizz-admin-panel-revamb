@@ -11,7 +11,14 @@ import { variantImage as pickVariantImage } from "@/lib/product-image";
 
 const API = CLIENT_API_BASE;
 
-type Variant = { id: string; sku?: string; barcode?: string; price: number; sale_price?: number | null; stock_qty: number; attributes: any };
+type Variant = {
+  id: string; sku?: string; barcode?: string; price: number; stock_qty: number; attributes: any;
+  /** Live shop (POS) campaign price, worked out by the API. */
+  offer_price?: number | null;
+  offer_campaign?: { id: string; name: string } | null;
+};
+/** Campaign price when one is running in the shop, else the regular price. */
+const shopPrice = (v: Variant) => (v.offer_price != null && v.offer_price < v.price ? v.offer_price : v.price);
 type ProductMedia = { media_url: string; media_type?: string; is_primary?: boolean; alt_text?: string | null };
 type Product = { id: string; name: string; slug: string; sku?: string | null; variants: Variant[]; media?: ProductMedia[] };
 
@@ -301,7 +308,7 @@ export default function PosPage() {
   const searchRef = useRef<HTMLInputElement>(null);
 
   function loadProducts() {
-    return fetch(`${API}/products?limit=200`).then((r) => r.json()).then((d) => {
+    return fetch(`${API}/products?limit=200&channel=shop`).then((r) => r.json()).then((d) => {
       setProducts(Array.isArray(d?.products) ? d.products : Array.isArray(d) ? d : []);
     });
   }
@@ -358,7 +365,7 @@ export default function PosPage() {
       }
       setCart(cart.map((c, i) => i === existing ? { ...c, qty: newQty } : c));
     } else {
-      const effectivePrice = (v.sale_price && v.sale_price > 0 && v.sale_price < v.price) ? v.sale_price : v.price;
+      const effectivePrice = shopPrice(v);
       setCart([...cart, { variant_id: v.id, name: p.name, color: v.attributes?.color || "", size: v.attributes?.size || "", price: effectivePrice, original_price: v.price, qty: 1, sku: v.sku }]);
     }
     setSearch("");
@@ -537,10 +544,11 @@ export default function PosPage() {
                           {v.sku && <p className="truncate text-[11px] text-slate-500">{v.sku}</p>}
                         </div>
                         <div className="shrink-0 text-right">
-                          {v.sale_price && v.sale_price > 0 && v.sale_price < v.price ? (
+                          {shopPrice(v) < v.price ? (
                             <div>
-                              <p className="text-sm font-medium text-teal-400">৳{v.sale_price}</p>
+                              <p className="text-sm font-medium text-teal-400">৳{shopPrice(v)}</p>
                               <p className="text-xs text-slate-500 line-through">৳{v.price}</p>
+                              {v.offer_campaign && <p className="max-w-[8rem] truncate text-[10px] text-teal-300/80">{v.offer_campaign.name}</p>}
                             </div>
                           ) : (
                             <p className="text-sm font-medium text-white">৳{v.price}</p>
