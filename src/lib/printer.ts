@@ -401,7 +401,7 @@ export async function testPrintEscPos(): Promise<void> {
     GS, 0x56, 0x42, 0x00, // partial cut
   ]);
   console.log("[ESC/POS] Sending test, bytes:", buf.length);
-  const result = await _device!.transferOut(_endpointOut, buf);
+  const result = await _device!.transferOut(_endpointOut, new Uint8Array(buf).buffer as ArrayBuffer);
   console.log("[ESC/POS] transferOut result:", result.status, "bytes:", result.bytesWritten);
 }
 
