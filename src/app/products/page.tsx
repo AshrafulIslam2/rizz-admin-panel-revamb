@@ -3,6 +3,7 @@ import { Suspense } from 'react'
 import AutoRefresh from '@/components/auto-refresh'
 import ProductsFilters, { type FilterOption } from '@/components/products-filters'
 import { backendFetch } from '@/lib/backend.server'
+import ProductsListView, { type ListProduct } from '@/components/products-list-view'
 
 type Product = {
   id: string | number
@@ -10,12 +11,13 @@ type Product = {
   description?: string
   sku?: string
   price?: number
+  production_price?: number | null
   stock_qty?: number
   status?: string
   is_published?: boolean
   category?: { name?: string; slug?: string } | null
   media?: { media_url: string; is_primary: boolean; media_type?: string; alt_text?: string | null }[]
-  variants?: { price: number; offer_price?: number | null; stock_qty?: number; reserved_qty?: number }[]
+  variants?: { price: number; offer_price?: number | null; price_override?: boolean; stock_qty?: number; reserved_qty?: number }[]
 }
 
 /**
@@ -134,6 +136,7 @@ export default async function ProductsPage({
   const categoryFilter = String(Array.isArray(sp.category) ? sp.category[0] : sp.category ?? 'all')
   const statusFilter = String(Array.isArray(sp.status) ? sp.status[0] : sp.status ?? 'all')
   const stockFilter = String(Array.isArray(sp.stock) ? sp.stock[0] : sp.stock ?? 'all')
+  const view = String(Array.isArray(sp.view) ? sp.view[0] : sp.view ?? 'grid') === 'list' ? 'list' : 'grid'
 
   const filtered = products.filter((p) => {
     if (!matchesSearch(p, q)) return false
@@ -168,8 +171,9 @@ export default async function ProductsPage({
   )
 
   /** Paging links must carry the filters, or page 2 would drop them. */
-  const hrefFor = (pageNo: number, size = perPage) => {
+  const hrefFor = (pageNo: number, size = perPage, v: string = view) => {
     const qs = new URLSearchParams()
+    if (v === 'list') qs.set('view', 'list')
     if (q) qs.set('q', q)
     if (categoryFilter !== 'all') qs.set('category', categoryFilter)
     if (statusFilter !== 'all') qs.set('status', statusFilter)
@@ -207,7 +211,39 @@ export default async function ProductsPage({
           </Suspense>
         </div>
 
-        <div className="mt-5 grid grid-cols-2 gap-3 sm:mt-6 sm:gap-4 lg:grid-cols-3">
+        {/* Grid (photos) or List (compact, prices editable in place) */}
+        <div className="mt-4 flex items-center justify-end gap-1">
+          {(['grid', 'list'] as const).map((v) => (
+            <Link key={v} href={hrefFor(page, perPage, v)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${view === v ? 'bg-slate-900 text-white' : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'}`}>
+              {v === 'grid' ? '▦ Grid' : '☰ List'}
+            </Link>
+          ))}
+        </div>
+
+        {view === 'list' ? (
+          <ProductsListView
+            products={pageItems.map((p): ListProduct => {
+              const prices = (p.variants ?? []).map((v) => v.offer_price ?? v.price)
+              return {
+                id: String(p.id),
+                name: p.name,
+                sku: p.sku ?? null,
+                category: p.category?.name ?? null,
+                live: isLive(p),
+                image: cardImage(p),
+                price: p.price ?? null,
+                production_price: p.production_price ?? null,
+                stock: totalStock(p),
+                variants: (p.variants ?? []).length,
+                own_price: (p.variants ?? []).filter((v) => v.price_override).length,
+                min_price: prices.length ? Math.min(...prices) : null,
+                max_price: prices.length ? Math.max(...prices) : null,
+              }
+            })}
+          />
+        ) : (
+        <div className="mt-3 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3">
           {pageItems.map((p: Product) => {
             const img = cardImage(p)
             const price = cardPrice(p)
@@ -270,6 +306,7 @@ export default async function ProductsPage({
             )
           })}
         </div>
+        )}
 
         {filtered.length === 0 ? (
           <p className="mt-6 rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-10 text-center text-sm text-slate-500">
