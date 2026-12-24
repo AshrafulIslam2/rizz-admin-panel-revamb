@@ -50,6 +50,17 @@ const NAV = [
     ],
   },
   {
+    section: "Wholesale Invoice",
+    items: [
+      { label: "Invoices & Dashboard", href: "/wholesale/invoices", icon: "▤" },
+      { label: "Generate Invoice", href: "/wholesale/invoices/new", icon: "+" },
+      { label: "Wholesale Clients", href: "/wholesale/clients", icon: "◎" },
+      { label: "Payment History", href: "/wholesale/payments", icon: "৳" },
+      { label: "Due Invoices", href: "/wholesale/invoices/due", icon: "!" },
+      { label: "Cleared Invoices", href: "/wholesale/invoices/cleared", icon: "✓" },
+    ],
+  },
+  {
     section: "Wholesale",
     items: [
       { label: "Production", href: "/wholesale/production", icon: "⚒" },
@@ -200,6 +211,8 @@ export default function Sidebar() {
 
   function isActive(href: string) {
     if (href === "/") return pathname === "/";
+    // Wholesale invoice sub-pages each light up on their own.
+    if (href === "/wholesale/invoices") return pathname === href || /^\/wholesale\/invoices\/(?!new|due|cleared)[^/]+/.test(pathname);
     return pathname.startsWith(href);
   }
 
