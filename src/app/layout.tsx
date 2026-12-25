@@ -33,7 +33,7 @@ export default function RootLayout({
         <ReduxProvider>
           <div className="flex min-h-screen">
             <Sidebar />
-            <main className="flex-1 pt-14 lg:pt-0">{children}</main>
+            <main className="min-w-0 flex-1 pt-14 lg:pt-0">{children}</main>
           </div>
         </ReduxProvider>
       </body>

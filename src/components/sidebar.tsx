@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { CLIENT_API_BASE } from "@/lib/api-base";
 
 const VERIFY_HREF = "/payments/verification";
@@ -27,12 +27,38 @@ function PaymentBadge() {
   );
 }
 
-const NAV = [
+type NavItem = { label: string; href: string; icon: string; need?: string };
+type NavEntry = NavItem | { section: string; collapsible?: boolean; items: NavItem[] };
+
+const EXPENSES: NavItem[] = [
+  { label: "Expense Dashboard", href: "/expenses", icon: "⊞" },
+  { label: "Add Expense", href: "/expenses/new", icon: "+", need: "add" },
+  { label: "All Expenses", href: "/expenses/all", icon: "☰" },
+  { label: "Expense Categories", href: "/expenses/categories", icon: "◈" },
+  { label: "Raw Material Purchase", href: "/expenses/purchases", icon: "◪" },
+  { label: "Material Master List", href: "/expenses/materials", icon: "▤" },
+  { label: "Supplier Management", href: "/expenses/suppliers", icon: "◩" },
+  { label: "Supplier Payment & Due", href: "/expenses/supplier-payments", icon: "৳" },
+  { label: "Employee Management", href: "/expenses/employees", icon: "◎", need: "payroll" },
+  { label: "Salary Management", href: "/expenses/salary", icon: "▦", need: "payroll" },
+  { label: "Employee Advance", href: "/expenses/advances", icon: "↗", need: "payroll" },
+  { label: "Overtime Management", href: "/expenses/overtime", icon: "◷", need: "payroll" },
+  { label: "Eid Bonus Management", href: "/expenses/bonus", icon: "☾", need: "payroll" },
+  { label: "Factory Expenses", href: "/expenses/factory", icon: "⌂" },
+  { label: "Showroom Expenses", href: "/expenses/showroom", icon: "◱" },
+  { label: "Machine & Asset Management", href: "/expenses/machines", icon: "⚒" },
+  { label: "Transport Expenses", href: "/expenses/transport", icon: "⇄" },
+  { label: "Expense Reports", href: "/expenses/reports", icon: "▲" },
+  { label: "Settings", href: "/expenses/settings", icon: "⚙", need: "settings" },
+];
+
+const NAV: NavEntry[] = [
   { label: "Dashboard", href: "/", icon: "⊞" },
   {
     section: "Analytics",
     items: [{ label: "Statistics", href: "/statistics", icon: "▲" }],
   },
+  { section: "Expense Management", collapsible: true, items: EXPENSES },
   {
     section: "Commerce",
     items: [
@@ -100,6 +126,63 @@ const NAV = [
   },
 ];
 
+/**
+ * A staff login sees only Expense Management, and there only what it may open.
+ * The cookie only shapes the menu; the server checks every page and call.
+ */
+function useNav(): NavEntry[] {
+  const [nav, setNav] = useState(NAV);
+  useEffect(() => {
+    const role = decodeURIComponent(document.cookie.match(/(?:^|; )admin_role=([^;]*)/)?.[1] ?? "");
+    if (!role.startsWith("staff:")) return;
+    const rights = role.slice(6).split(".");
+    setNav([{ section: "Expense Management", items: EXPENSES.filter((i) => !i.need || rights.includes(i.need)) }]);
+  }, []);
+  return nav;
+}
+
+const linkClass = (on: boolean) =>
+  `flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
+    on ? "bg-white/15 text-white" : "text-white/70 hover:bg-white/8 hover:text-white"
+  }`;
+
+/** One group of the menu. A long one can be folded; it opens by itself on its own pages. */
+function NavSection({ item, first, onNavigate, isActive }: { item: Extract<NavEntry, { section: string }>; first: boolean; onNavigate: () => void; isActive: (href: string) => boolean }) {
+  const here = item.items.some((i) => isActive(i.href));
+  const [open, setOpen] = useState(!item.collapsible || here);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (here) setOpen(true); }, [here]);
+  // The page that is open is scrolled into view in a long menu.
+  useEffect(() => { if (open && here) box.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" }); }, [open, here]);
+  return (
+    <div ref={box} className={first ? "" : "mt-4"}>
+      {item.collapsible ? (
+        <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
+          className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition ${here ? "text-white" : "text-white/80 hover:bg-white/8 hover:text-white"}`}>
+          <span className="text-base text-teal-400">৳</span>
+          {item.section}
+          <span className={`ml-auto text-xs text-slate-500 transition ${open ? "rotate-90" : ""}`}>▶</span>
+        </button>
+      ) : (
+        <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-[0.3em] text-slate-500">
+          {item.section}
+        </p>
+      )}
+      {open && (
+        <div className={item.collapsible ? "ml-3 border-l border-white/10 pl-1" : ""}>
+          {item.items.map((sub) => (
+            <Link key={sub.href} href={sub.href} onClick={onNavigate} aria-current={isActive(sub.href) ? "page" : undefined} className={linkClass(isActive(sub.href))}>
+              <span className="text-base">{sub.icon}</span>
+              {sub.label}
+              {sub.href === VERIFY_HREF && <PaymentBadge />}
+            </Link>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function NavContent({
   onNavigate,
   handleLogout,
@@ -109,6 +192,7 @@ function NavContent({
   handleLogout: () => void;
   isActive: (href: string) => boolean;
 }) {
+  const nav = useNav();
   return (
     <>
       <div className="border-b border-white/10 px-5 py-5">
@@ -119,15 +203,15 @@ function NavContent({
       </div>
 
       <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-        {NAV.map((item, i) => {
-          if ("href" in item && item.href) {
+        {nav.map((item, i) => {
+          if ("href" in item) {
             return (
               <Link
-                key={item.href as string}
-                href={item.href as string}
+                key={item.href}
+                href={item.href}
                 onClick={onNavigate}
                 className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                  isActive(item.href as string)
+                  isActive(item.href)
                     ? "bg-white/15 text-white"
                     : "text-white/70 hover:bg-white/8 hover:text-white"
                 }`}
@@ -138,29 +222,7 @@ function NavContent({
             );
           }
 
-          return (
-            <div key={item.section} className={i > 0 ? "mt-4" : ""}>
-              <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-[0.3em] text-slate-500">
-                {item.section}
-              </p>
-              {(item.items ?? []).map((sub) => (
-                <Link
-                  key={sub.href}
-                  href={sub.href}
-                  onClick={onNavigate}
-                  className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                    isActive(sub.href)
-                      ? "bg-white/15 text-white"
-                      : "text-white/70 hover:bg-white/8 hover:text-white"
-                  }`}
-                >
-                  <span className="text-base">{sub.icon}</span>
-                  {sub.label}
-                  {sub.href === VERIFY_HREF && <PaymentBadge />}
-                </Link>
-              ))}
-            </div>
-          );
+          return <NavSection key={item.section} item={item} first={i === 0} onNavigate={onNavigate} isActive={isActive} />;
         })}
       </nav>
 
@@ -190,6 +252,7 @@ export default function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
   const [open, setOpen] = useState(false);
+  const nav = useNav();
 
   // Close drawer on route change
   useEffect(() => {
@@ -213,6 +276,9 @@ export default function Sidebar() {
     if (href === "/") return pathname === "/";
     // Wholesale invoice sub-pages each light up on their own.
     if (href === "/wholesale/invoices") return pathname === href || /^\/wholesale\/invoices\/(?!new|due|cleared)[^/]+/.test(pathname);
+    // Expense pages: the dashboard and "Add" only on themselves; one entry belongs to All Expenses.
+    if (href === "/expenses" || href === "/expenses/new") return pathname === href;
+    if (href === "/expenses/all" && pathname.startsWith("/expenses/entry/")) return true;
     return pathname.startsWith(href);
   }
 
@@ -268,15 +334,15 @@ export default function Sidebar() {
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-          {NAV.map((item, i) => {
-            if ("href" in item && item.href) {
+          {nav.map((item, i) => {
+            if ("href" in item) {
               return (
                 <Link
-                  key={item.href as string}
-                  href={item.href as string}
+                  key={item.href}
+                  href={item.href}
                   onClick={() => setOpen(false)}
                   className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                    isActive(item.href as string)
+                    isActive(item.href)
                       ? "bg-white/15 text-white"
                       : "text-white/70 hover:bg-white/8 hover:text-white"
                   }`}
@@ -286,29 +352,7 @@ export default function Sidebar() {
                 </Link>
               );
             }
-            return (
-              <div key={item.section} className={i > 0 ? "mt-4" : ""}>
-                <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-[0.3em] text-slate-500">
-                  {item.section}
-                </p>
-                {(item.items ?? []).map((sub) => (
-                  <Link
-                    key={sub.href}
-                    href={sub.href}
-                    onClick={() => setOpen(false)}
-                    className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                      isActive(sub.href)
-                        ? "bg-white/15 text-white"
-                        : "text-white/70 hover:bg-white/8 hover:text-white"
-                    }`}
-                  >
-                    <span className="text-base">{sub.icon}</span>
-                    {sub.label}
-                    {sub.href === VERIFY_HREF && <PaymentBadge />}
-                  </Link>
-                ))}
-              </div>
-            );
+            return <NavSection key={item.section} item={item} first={i === 0} onNavigate={() => setOpen(false)} isActive={isActive} />;
           })}
         </nav>
 
@@ -332,8 +376,8 @@ export default function Sidebar() {
         </div>
       </aside>
 
-      {/* ── Desktop sidebar (unchanged) ── */}
-      <aside className="hidden w-64 shrink-0 flex-col bg-slate-950 lg:flex">
+      {/* ── Desktop sidebar ── */}
+      <aside className="hidden w-64 shrink-0 flex-col bg-slate-950 lg:sticky lg:top-0 lg:flex lg:h-screen">
         <NavContent
           onNavigate={() => {}}
           handleLogout={handleLogout}

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ADMIN_KEY_HEADER, adminKey, backendUrl } from "@/lib/backend.server";
+import { SESSION_COOKIE, readSession, staffMay } from "@/lib/session";
 
 /**
  * Authenticated proxy: browser → /api/backend/<path> → backend /<path>.
@@ -7,7 +8,8 @@ import { ADMIN_KEY_HEADER, adminKey, backendUrl } from "@/lib/backend.server";
  * src/proxy.ts already rejects any /api/* request without a valid admin
  * session, so by the time a request reaches here the user is logged in. This
  * handler adds the secret admin key and forwards the call. Cookies and other
- * browser headers are deliberately not passed on.
+ * browser headers are deliberately not passed on. x-admin-user says who is
+ * signed in; it is always set here, so a browser cannot pretend to be someone else.
  */
 
 const FORWARD_REQUEST_HEADERS = ["content-type", "accept", "accept-language"];
@@ -29,6 +31,12 @@ async function forward(req: NextRequest, ctx: Ctx): Promise<Response> {
     return NextResponse.json({ message: "Invalid path." }, { status: 400 });
   }
 
+  const session = await readSession(req.cookies.get(SESSION_COOKIE)?.value);
+  if (!session) return NextResponse.json({ message: "Please sign in again." }, { status: 401 });
+  if (session.role === "staff" && !staffMay(`/api/backend/${path.join("/")}`)) {
+    return NextResponse.json({ message: "This login can only open Expense Management." }, { status: 403 });
+  }
+
   const target = `${backendUrl()}/${path.map(encodeURIComponent).join("/")}${req.nextUrl.search}`;
 
   const headers = new Headers();
@@ -37,6 +45,7 @@ async function forward(req: NextRequest, ctx: Ctx): Promise<Response> {
     if (value) headers.set(name, value);
   }
   headers.set(ADMIN_KEY_HEADER, key);
+  headers.set("x-admin-user", encodeURIComponent(session.role === "staff" ? `staff:${session.id}` : `owner:${session.email}`));
 
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
 

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { verifySessionToken, SESSION_COOKIE } from "@/lib/session";
+import { SESSION_COOKIE, readSession, staffMay } from "@/lib/session";
 
 const PUBLIC_PATHS = ["/login", "/api/auth/login"];
 
@@ -10,15 +10,22 @@ export async function proxy(req: NextRequest) {
     return NextResponse.next();
   }
 
-  const token = req.cookies.get(SESSION_COOKIE)?.value;
-  const valid = token ? await verifySessionToken(token) : false;
+  const session = await readSession(req.cookies.get(SESSION_COOKIE)?.value);
 
-  if (!valid) {
+  if (!session) {
     if (pathname.startsWith("/api/")) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
     const loginUrl = new URL("/login", req.url);
     return NextResponse.redirect(loginUrl);
+  }
+
+  // Staff logins work in Expense Management and nowhere else.
+  if (session.role === "staff" && !staffMay(pathname)) {
+    if (pathname.startsWith("/api/")) {
+      return NextResponse.json({ message: "This login can only open Expense Management." }, { status: 403 });
+    }
+    return NextResponse.redirect(new URL("/expenses", req.url));
   }
 
   return NextResponse.next();
